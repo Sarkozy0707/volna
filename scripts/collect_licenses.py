@@ -44,10 +44,11 @@ def main() -> None:
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
     lock = tomllib.loads((ROOT / 'Cargo.lock').read_text('utf-8'))
+    project = tomllib.loads((ROOT / 'Cargo.toml').read_text('utf-8'))['package']
     packages = {(p['name'], p['version']): p for p in lock['package'] if 'source' in p}
     tree = args.tree.read_text('utf-8-sig')
     included = set(re.findall(r'^([A-Za-z0-9_-]+) v([^\s]+)', tree, flags=re.M))
-    included.discard(('volna', '0.5.0'))
+    included.discard((project['name'], project['version']))
     if not included or not included <= packages.keys():
         raise ValueError(f'Target tree does not match Cargo.lock: {included - packages.keys()}')
     output = args.output.resolve()
@@ -135,7 +136,7 @@ def main() -> None:
         raise ValueError('\n'.join(missing))
     index = {'schema': 1, 'scope': 'target Cargo tree normal+build dependencies with installer feature; conservative superset, not a byte-level linked-symbol inventory', 'target': 'x86_64-pc-windows-gnu', 'cargoLockSha256': sha(ROOT / 'Cargo.lock'), 'cargoTreeSha256': sha(args.tree), 'components': records, 'lockOnly': [{'name': k[0], 'version': k[1], 'reason': 'not in supplied Windows normal+build target tree'} for k in sorted(packages.keys() - included)], 'runtimeNotices': runtime_records}
     (output / 'THIRD_PARTY_COMPONENTS.json').write_text(json.dumps(index, ensure_ascii=False, indent=2) + '\n', 'utf-8')
-    (output / 'THIRD_PARTY_NOTICES.txt').write_text('Volna 0.5.0 — third-party terms\nOriginal-project license is not specified. Third-party terms below remain applicable.\nThe component index describes scope; inclusion here does not mean a separate library binary is shipped.\n' + ''.join(chunks), 'utf-8')
+    (output / 'THIRD_PARTY_NOTICES.txt').write_text('Volna ' + project['version'] + ' — third-party terms\nOriginal-project license is not specified. Third-party terms below remain applicable.\nThe component index describes scope; inclusion here does not mean a separate library binary is shipped.\n' + ''.join(chunks), 'utf-8')
     with zipfile.ZipFile(output / 'THIRD_PARTY_SOURCES.zip', 'x', compression=zipfile.ZIP_DEFLATED) as bundle:
         for archive in sources:
             bundle.write(archive, archive.name)

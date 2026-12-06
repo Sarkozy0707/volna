@@ -26,6 +26,8 @@ try {
     $env:VOLNA_WINDRES = $windres
     $env:VOLNA_SETUP_PAYLOAD_RS = $null
     $env:PYTHONIOENCODING = 'utf-8'
+    $loader = & (Join-Path $PSScriptRoot 'stage_webview2_loader.ps1') -CargoHome $CargoHome -Output (Join-Path $env:CARGO_TARGET_DIR 'release')
+    $env:PATH = (Join-Path $env:CARGO_TARGET_DIR 'release') + ';' + $env:PATH
     if (-not $SkipTests) {
         & $cargo test --release --locked --offline --bin volna --lib --tests
         if ($LASTEXITCODE -ne 0) { throw 'Application tests failed' }
@@ -42,7 +44,7 @@ try {
     & $Python (Join-Path $PSScriptRoot 'collect_licenses.py') --tree $treePath --cargo-home $CargoHome --rust-root $RustRoot --output $licenses
     if ($LASTEXITCODE -ne 0) { throw 'License completeness/checksum gate failed' }
     $package = Join-Path $out 'package'
-    & $Python (Join-Path $PSScriptRoot 'package_windows.py') --exe (Join-Path $env:CARGO_TARGET_DIR 'release\volna.exe') --licenses $licenses --out $package --objdump $objdump
+    & $Python (Join-Path $PSScriptRoot 'package_windows.py') --exe (Join-Path $env:CARGO_TARGET_DIR 'release\volna.exe') --webview2-loader $loader --licenses $licenses --out $package --objdump $objdump
     if ($LASTEXITCODE -ne 0) { throw 'Portable/payload preparation failed' }
     $env:VOLNA_SETUP_PAYLOAD_RS = Join-Path $package 'setup_payload.rs'
     & $cargo build --release --locked --offline --features installer --bin volna-setup

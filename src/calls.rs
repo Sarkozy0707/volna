@@ -112,6 +112,15 @@ impl Calls {
         let Some(active)=&self.active else {return false;};
         self.peers.get(peer).is_some_and(|p|p.room==active.room && p.channel==active.channel && p.session==session && p.seen.elapsed()<Duration::from_secs(12))
     }
+    /// Renew only an existing live membership after the engine has authenticated
+    /// and delivered a datagram for this exact room and both call sessions.
+    /// Traffic cannot admit a peer, change sessions, or revive an expired peer.
+    pub fn media_activity(&mut self, peer:&PeerId, room:&str, local_session:&str, remote_session:&str)->bool {
+        let Some(active)=&self.active else {return false;};
+        if active.room!=room || active.session!=local_session || !self.target(peer,remote_session) {return false;}
+        let Some(remote)=self.peers.get_mut(peer) else {return false;};
+        remote.seen=Instant::now();true
+    }
     pub fn participants(&self)->Vec<Value> {
         let Some(active)=&self.active else {return vec![];};
         self.peers.iter().filter(|(_,p)|p.room==active.room && p.channel==active.channel && p.seen.elapsed()<Duration::from_secs(12))
@@ -210,6 +219,25 @@ mod tests {
     use super::*;
     fn peer()->PeerId {libp2p::identity::Keypair::generate_ed25519().public().to_peer_id()}
     fn presence(session:&str)->MediaPacket {MediaPacket {version:1,id:uuid::Uuid::new_v4().to_string(),channel:"voice".into(),session:session.into(),sent_at:crate::model::now_ms(),payload:MediaPayload::Presence {name:"Анна".into(),controls:Controls::default(),addresses:vec![]}}}
+    #[test]
+    fn delivered_media_renews_only_exact_live_call_membership() {
+        let mut calls=Calls::default();let local=calls.join("room".into(),"voice".into()).unwrap();
+        let remote=peer();let session=uuid::Uuid::new_v4().to_string();
+        calls.ingest(remote,"room",presence(&session)).unwrap();
+        calls.peers.get_mut(&remote).unwrap().seen=Instant::now()-Duration::from_secs(11);
+        for (room,local_session,remote_session) in [("other",local.as_str(),session.as_str()),("room","old",session.as_str()),("room",local.as_str(),"old")] {
+            assert!(!calls.media_activity(&remote,room,local_session,remote_session));
+        }
+        assert!(calls.media_activity(&remote,"room",&local,&session));
+        assert!(calls.peers.get(&remote).unwrap().seen.elapsed()<Duration::from_secs(1));
+        calls.peers.get_mut(&remote).unwrap().seen=Instant::now()-Duration::from_secs(13);
+        assert!(!calls.media_activity(&remote,"room",&local,&session));calls.prune();
+        assert!(!calls.media_activity(&remote,"room",&local,&session));assert!(calls.participants().is_empty());
+        calls.ingest(remote,"room",presence(&session)).unwrap();
+        let mut leave=presence(&session);leave.payload=MediaPayload::Leave;calls.ingest(remote,"room",leave).unwrap();
+        assert!(!calls.media_activity(&remote,"room",&local,&session));
+        assert!(!calls.media_activity(&peer(),"room",&local,&session));
+    }
     #[test]
     fn old_call_signals_cannot_reopen_a_new_session() {
         let mut calls=Calls::default();let old=calls.join("room".into(),"voice".into()).unwrap();let remote=peer();let remote_session=uuid::Uuid::new_v4().to_string();

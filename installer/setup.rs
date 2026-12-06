@@ -13,7 +13,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STATE: &str = "install-state.json";
 const REG_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sarkozy0707.Volna.Alpha";
 const MAX_FILE: u64 = 512 * 1024 * 1024;
-const ALLOWED: &[&str] = &["volna.exe", "volna-setup.exe", "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll", "README.md", "LICENSE", "THIRD_PARTY.md", "THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_COMPONENTS.json", "THIRD_PARTY_SOURCES.zip", "INSTALL.md", "FRIEND-TEST.md", "SHA256SUMS.txt"];
+const ALLOWED: &[&str] = &["volna.exe", "volna-setup.exe", "WebView2Loader.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll", "README.md", "LICENSE", "THIRD_PARTY.md", "THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_COMPONENTS.json", "THIRD_PARTY_SOURCES.zip", "INSTALL.md", "FRIEND-TEST.md", "SHA256SUMS.txt"];
 
 pub struct PayloadFile { pub name: &'static str, pub sha256: &'static str, pub bytes: &'static [u8] }
 include!(concat!(env!("OUT_DIR"), "/setup_payload.rs"));
@@ -30,6 +30,13 @@ struct Shortcut { desktop: bool, sha256: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstallState { product: String, schema: u32, active: String, previous: Option<String>, versions: Vec<OwnedVersion>, shortcuts: Vec<Shortcut> }
+
+fn manager_version(state: &InstallState) -> Result<&OwnedVersion> {
+    // Installation appends new owned versions. Keep the newest capable manager
+    // for launch/uninstall even when rollback selects an older application.
+    // An old manager may not recognize newly introduced payload filenames.
+    state.versions.last().context("Нет менеджера установленной программы")
+}
 
 fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> { value.as_ref().encode_wide().chain(Some(0)).collect() }
 fn hash(bytes: &[u8]) -> String { hex::encode(Sha256::digest(bytes)) }
@@ -125,6 +132,16 @@ impl Target {
         for file in &version.files { ensure!(hash_file(&self.file(&version.id, &file.name)?)? == file.sha256, "Файл изменён: {}", file.name); }
         Ok(())
     }
+    fn manager_path(&self, state: &InstallState) -> Result<PathBuf> {
+        let manager = manager_version(state)?;
+        let owned = manager.files.iter().find(|f| f.name == "volna-setup.exe").context("Нет менеджера версии")?;
+        let path = self.file(&manager.id, &owned.name)?;
+        // Rollback must work when the newest application's payload is damaged.
+        // The helper has system-only imports and is verified independently;
+        // rollback/launch separately verify the complete active application.
+        ensure!(hash_file(&path)? == owned.sha256, "Менеджер установки изменён");
+        Ok(path)
+    }
     fn ensure_closed(&self, state: &InstallState) -> Result<()> {
         // Windows image sections deny a write open for a running application.
         // No process enumeration or forced termination, and no profile access.
@@ -177,7 +194,7 @@ impl Target {
         Ok(format!("Volna {VERSION} установлена. Данные профиля сохранены."))
     }
     fn integrate(&self, state: &mut InstallState, start_menu: bool, desktop: bool) -> Result<()> {
-        let helper = self.file(&state.active, "volna-setup.exe")?;
+        let helper = self.manager_path(state)?;
         let exe = self.file(&state.active, "volna.exe")?;
         for (is_desktop, enabled) in [(false, start_menu), (true, desktop)] {
             if enabled {
@@ -207,6 +224,7 @@ impl Target {
         register(&self.root, &helper, version)?; Ok(())
     }
     fn launch(&self) -> Result<()> {
+        ensure!(!self.test, "Запуск приложения из test-root запрещён: используйте отдельный явный тестовый профиль");
         let state = self.state()?.context("Volna ещё не установлена")?;
         let version = state.versions.iter().find(|v| v.id == state.active).context("Активная версия")?;
         self.verify_version(version)?;
@@ -350,7 +368,7 @@ impl eframe::App for SetupUi {
             ui.add_space(10.0); ui.small(format!("Каталог: {}", self.target.root.display()));
             ui.small("Профиль и история хранятся отдельно и сохраняются при удалении.");
             ui.add_space(10.0); ui.checkbox(&mut self.start_menu, "Ярлык в меню «Пуск»"); ui.checkbox(&mut self.desktop, "Ярлык на рабочем столе");
-            ui.small("Звонки открываются в отдельном окне Microsoft Edge. Камера/микрофон — только по вашему действию.");
+            ui.small("Звонки встроены в Volna; нужен Microsoft WebView2 Runtime. Микрофон и камера — по вашему действию.");
             ui.small("Alpha не подписана. Автообновления и автозапуска нет."); ui.add_space(14.0);
             ui.horizontal(|ui| {
                 if ui.add_enabled(!self.installed, egui::Button::new("Установить / обновить")).clicked() {
@@ -371,4 +389,40 @@ mod tests {
     #[test] fn manifest_rejects_traversal_and_unknown_owned_files() { let mut s = state(); assert!(check_state(&s).is_ok()); s.versions[0].files[0].name = "..\\profile\\identity.key".into(); assert!(check_state(&s).is_err()); s = state(); s.versions[0].id = "..".into(); assert!(check_state(&s).is_err()); }
     #[test] fn manifest_requires_existing_active_version_and_unique_files() { let mut s = state(); s.active = "0.4.0-other".into(); assert!(check_state(&s).is_err()); s = state(); let duplicate = s.versions[0].files[0].clone(); s.versions[0].files.push(duplicate); assert!(check_state(&s).is_err()); }
     #[test] fn payload_verification_detects_alteration() { let original = hash(b"owned payload"); assert_ne!(original, hash(b"changed payload")); assert!(valid_hash(&original)); assert!(!valid_name("profile.json")); }
+    #[test] fn test_root_launch_fails_before_profile_or_process_access() {
+        let root = std::env::temp_dir().join(format!("Volna-Installer-Test-{}", uuid::Uuid::new_v4()));
+        let target = Target::new(Some(root.clone())).unwrap();
+        assert!(target.launch().unwrap_err().to_string().contains("test-root"));
+        assert!(!root.exists());
+    }
+    #[test] fn rollback_keeps_new_manager_for_payload_names_unknown_to_old_versions() {
+        let mut s=state();let mut newer=s.versions[0].clone();newer.id="0.6.0-new".into();
+        newer.files.push(OwnedFile {name:"WebView2Loader.dll".into(),sha256:"c".repeat(64)});
+        s.versions.push(newer);s.previous=Some("0.6.0-new".into());
+        assert!(check_state(&s).is_ok());assert_eq!(s.active,"0.5.0-abcdef");
+        assert_eq!(manager_version(&s).unwrap().id,"0.6.0-new");
+        assert_ne!(manager_version(&s).unwrap().id,s.active);
+        s.active="0.6.0-new".into();assert_eq!(manager_version(&s).unwrap().id,"0.6.0-new");
+    }
+    #[test] fn rollback_manager_accepts_damaged_inactive_app_but_rejects_damaged_helper() {
+        let root = std::env::temp_dir().join(format!("Volna-Installer-Test-{}", uuid::Uuid::new_v4()));
+        let target = Target::new(Some(root.clone())).unwrap();
+        let version_dir = root.join("versions").join("0.6.0-new");
+        fs::create_dir_all(&version_dir).unwrap();
+        let helper = version_dir.join("volna-setup.exe");
+        let app = version_dir.join("volna.exe");
+        fs::write(&helper, b"owned manager").unwrap();
+        fs::write(&app, b"damaged inactive application").unwrap();
+        let mut s = state();
+        s.versions.push(OwnedVersion { id: "0.6.0-new".into(), files: vec![
+            OwnedFile { name: "volna-setup.exe".into(), sha256: hash(b"owned manager") },
+            OwnedFile { name: "volna.exe".into(), sha256: hash(b"original application") },
+        ] });
+        assert!(target.verify_version(s.versions.last().unwrap()).is_err());
+        assert_eq!(target.manager_path(&s).unwrap(), helper);
+        fs::write(&helper, b"altered manager").unwrap();
+        assert!(target.manager_path(&s).is_err());
+        fs::remove_file(helper).unwrap(); fs::remove_file(app).unwrap();
+        fs::remove_dir(&version_dir).unwrap(); fs::remove_dir(root.join("versions")).unwrap(); fs::remove_dir(root).unwrap();
+    }
 }

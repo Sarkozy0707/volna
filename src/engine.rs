@@ -29,7 +29,6 @@ struct Engine {
     relay_listeners:HashMap<String,libp2p::core::transport::ListenerId>,
     routes:HashMap<libp2p::swarm::ConnectionId,ConnectionRoute>,
     tunnel:crate::rtc_tunnel::RtcTunnel,
-    local_ips:BTreeSet<std::net::IpAddr>,
     tunnel_contexts:HashMap<PeerId,String>,
     tunnel_pending:HashMap<OutboundRequestId,(PeerId,Instant)>,
     tunnel_rates:HashMap<PeerId,(Instant,usize,usize)>,
@@ -88,7 +87,7 @@ pub fn start_with_options(path:PathBuf,port:u16,mut options:network::Options)->R
                 }
                 let mut engine = Engine { store, identity:key, nickname, theme, last_room_opened:None, last_room_open_failed:None, live_message_ids:VecDeque::new(), rooms:rooms.into_iter().map(|r| (r.id().to_owned(),r)).collect(), events:history,
                     swarm,tx,lamport,pending:HashMap::new(),cursors:HashMap::new(),voice:None,muted:false,deafened:false,presence:HashMap::new(),voice_sequence:HashMap::new(),rates:HashMap::new(),addresses:BTreeSet::new(),status:"Готов к подключению".into(),known_addresses:BTreeSet::new(),reconnect_round:0,reconnect_tries:HashMap::new(),bridge,calls:Calls::default(),media_rates:HashMap::new(),options,relay_listeners:HashMap::new(),routes:HashMap::new(),
-                    tunnel:crate::rtc_tunnel::RtcTunnel::new([])?,local_ips:BTreeSet::new(),tunnel_contexts:HashMap::new(),tunnel_pending:HashMap::new(),tunnel_rates:HashMap::new(),tunnel_sent:0,tunnel_received:0,tunnel_sent_bytes:0,tunnel_received_bytes:0,join_started:HashMap::new(),room_synced:HashMap::new(),
+                    tunnel:crate::rtc_tunnel::RtcTunnel::new([])?,tunnel_contexts:HashMap::new(),tunnel_pending:HashMap::new(),tunnel_rates:HashMap::new(),tunnel_sent:0,tunnel_received:0,tunnel_sent_bytes:0,tunnel_received_bytes:0,join_started:HashMap::new(),room_synced:HashMap::new(),
                     auto,auto_status,auto_generation,auto_last_hint:None,auto_events_open,auto_proxies:HashMap::new(),auto_routes:HashMap::new(),contact_generations:HashMap::new(),native_tcp_port:0 };
                 engine.update_auto_access()?;
                 engine.reserve_relays();
@@ -108,6 +107,22 @@ pub fn start_with_options(path:PathBuf,port:u16,mut options:network::Options)->R
 }
 
 impl Engine {
+    fn refresh_local_interfaces(&mut self) {
+        // Swarm has already updated its current listener map before emitting
+        // New/Expired/Closed events. One IP can still have TCP/QUIC listeners.
+        let ips=current_listener_ips(self.swarm.listeners());
+        self.native_tcp_port=self.swarm.listeners().find_map(|address| {
+            match address.iter().collect::<Vec<_>>().as_slice() {
+                [libp2p::multiaddr::Protocol::Ip4(ip),libp2p::multiaddr::Protocol::Tcp(port)] if ip.is_loopback()=>Some(*port),
+                _=>None,
+            }
+        }).unwrap_or(0);
+        self.auto.set_local_listener(self.native_tcp_port);
+        if self.tunnel.set_local_ips(ips).is_err() {
+            self.leave_call();self.notice("Не удалось обновить локальные медиамаршруты. Подключитесь к звонку снова.");
+        }
+    }
+
     fn notice(&self, message: impl Into<String>) { let _ = self.tx.try_send(UiEvent::Notice(message.into())); }
     fn trace(&self, message: impl AsRef<str>) { if std::env::var_os("VOLNA_TRACE").is_some() { eprintln!("volna: {}",message.as_ref()); } }
     fn dial(&mut self, value: &str) -> Result<()> {
@@ -376,13 +391,19 @@ impl Engine {
                 ensure!(["direct","p2p"].contains(&config.media_route.as_str()),"Неизвестный маршрут медиа");
                 self.configure_network(config.relays)?;self.calls.ice_servers=config.ice_servers;self.calls.relay_only=config.relay_only;self.calls.media_route=config.media_route;
             },
-            Command::OpenCall {room_id,channel_id}=>{
+            Command::OpenCall {request_id,room_id,channel_id}=>{
                 ensure!(self.state(&room_id)?.channels.iter().any(|c|c.id==channel_id && c.kind==ChannelKind::Voice),"Голосовой канал не найден");
-                let url=format!("{}&room={room_id}&channel={channel_id}",self.bridge.url());
-                crate::media_window::open(&url).context("Не удалось открыть окно звонка")?;
-                self.status="Медиапанель открыта. Подключитесь кнопкой в ней".into();
+                self.voice=None; self.leave_call();
+                let owner=self.bridge.native_host()?;
+                let url=format!("{}&room={room_id}&channel={channel_id}&embedded=1&client={}",self.bridge.url(),owner.client_id);
+                self.tx.try_send(UiEvent::OpenCall {request_id,room_id,channel_id,url,owner})
+                    .map_err(|_|anyhow::anyhow!("Интерфейс звонка недоступен. Повторите вход."))?;
+                self.status="Комната звонка открывается в Volna".into();
             },
-            Command::Media {command,reply}=>{
+            Command::Media {authority,command,reply}=>{
+                if !self.bridge.authorize_command(&authority,&command) {
+                    let _=reply.send(Err("Медиапанель уже закрыта или заменена".into()));return Ok(true);
+                }
                 if reply.is_closed() && !matches!(&command,MediaCommand::Leave) {return Ok(true);}
                 let result=self.media_command(command).map_err(|e|format!("{e:#}"));
                 self.publish_media();let _=reply.send(result);
@@ -476,7 +497,7 @@ impl Engine {
             serde_json::json!({"id":r.id(),"name":r.descriptor.body.name,"channels":state.channels.iter().filter(|c|c.kind==ChannelKind::Voice).map(|c|serde_json::json!({"id":c.id,"name":c.name})).collect::<Vec<_>>()})
         }).collect();
         let status=if self.calls.active.is_some() {"Вы в комнате. Состояние медиасоединений показано на карточках участников."} else {"Выберите канал и подключитесь к звонку. Устройства включаются только по вашему действию."};
-        self.bridge.publish(serde_json::json!({"theme":self.theme,"peer":self.identity.public().to_peer_id().to_string(),"name":self.nickname,"rooms":rooms,"call":self.calls.active,"participants":self.calls.participants(),"mic":self.calls.controls.mic,"deafened":self.calls.controls.deafened,"camera":self.calls.controls.camera,"screen":self.calls.controls.screen,"ice_servers":self.calls.ice_servers,"relay_only":self.calls.relay_only,"media_route":self.calls.media_route,"network":self.network_view(),"status":status}));
+        self.bridge.publish(serde_json::json!({"theme":self.theme,"peer":self.identity.public().to_peer_id().to_string(),"name":self.nickname,"rooms":rooms,"call":self.calls.active,"participants":self.calls.participants(),"mic":self.calls.controls.mic,"deafened":self.calls.controls.deafened,"camera":self.calls.controls.camera,"screen":self.calls.controls.screen,"ice_servers":self.calls.ice_servers,"relay_only":self.calls.relay_only,"media_route":self.calls.media_route,"network":self.network_view(),"tunnel_stats":self.tunnel.stats(),"status":status}));
     }
     fn leave_call(&mut self) {
         if let Some(active)=self.calls.active.clone() {
@@ -568,6 +589,7 @@ impl Engine {
             crate::calls::validate_peer_addresses(peer,addresses)?
         } else {vec![]};
         let mut event=self.calls.ingest(peer,&request.room,packet)?;
+        let mut candidate_events=Vec::new();
         for address in discovered {if self.known_addresses.len()<256 {self.known_addresses.insert(address);}}
         if let Some(event)=event.as_mut() {
             let local=self.calls.active.clone().context("Нет активного звонка")?;
@@ -575,8 +597,17 @@ impl Engine {
             self.prepare_tunnel(peer,&local.room,&local.session,&remote)?;
             if self.calls.media_route=="p2p" {
                 if let Some(candidate)=event.pointer("/data/candidate/candidate").and_then(serde_json::Value::as_str) {
-                    let Some(rewritten)=self.tunnel.rewrite_remote_candidate(&peer,&local.room,&local.session,&remote,candidate)? else {return Ok(());};
-                    event["data"]["candidate"]["candidate"]=serde_json::Value::String(rewritten);
+                    // A normal granted microphone uses interface-bound WebRTC
+                    // sockets on Windows. Offer our own local interface routes
+                    // as well as loopback, without using any remote IP as a dial.
+                    let mut rewritten=self.tunnel.rewrite_remote_candidates(&peer,&local.room,&local.session,&remote,candidate)?.into_iter();
+                    let Some(first)=rewritten.next() else {return Ok(());};
+                    event["data"]["candidate"]["candidate"]=serde_json::Value::String(first);
+                    for candidate in rewritten {
+                        let mut extra=event.clone();
+                        extra["data"]["candidate"]["candidate"]=serde_json::Value::String(candidate);
+                        candidate_events.push(extra);
+                    }
                 }
                 if let Some(sdp)=event.pointer("/data/description/sdp").and_then(serde_json::Value::as_str) {
                     let rewritten=self.tunnel.rewrite_remote_sdp(&peer,&local.room,&local.session,&remote,sdp)?;
@@ -584,7 +615,8 @@ impl Engine {
                 }
             }
         }
-        self.publish_media();if let Some(event)=event {self.bridge.push(event);}Ok(())
+        self.publish_media();if let Some(event)=event {self.bridge.push(event);}
+        for event in candidate_events {self.bridge.push(event);}Ok(())
     }
     fn prepare_tunnel(&mut self,peer:PeerId,room:&str,local:&str,remote:&str)->Result<()> {
         self.tunnel.configure(peer,room,local,remote)?;self.tunnel_contexts.insert(peer,remote.into());Ok(())
@@ -618,7 +650,10 @@ impl Engine {
         rate.1+=request.datagrams.len();rate.2+=size;ensure!(rate.1<=2048 && rate.2<=2*1024*1024,"Лимит медиатрафика участника");
         for bytes in request.datagrams {
             let delivered=self.tunnel.forward_incoming(&peer,&request.room,&session,&request.session,&bytes)?;
-            if delivered>0 {self.tunnel_received=self.tunnel_received.saturating_add(1);self.tunnel_received_bytes=self.tunnel_received_bytes.saturating_add(bytes.len() as u64);}
+            if delivered>0 {
+                self.calls.media_activity(&peer,&request.room,&session,&request.session);
+                self.tunnel_received=self.tunnel_received.saturating_add(1);self.tunnel_received_bytes=self.tunnel_received_bytes.saturating_add(bytes.len() as u64);
+            }
         }
         Ok(())
     }
@@ -763,26 +798,24 @@ impl Engine {
                 _=media_tick.tick()=>{
                     self.calls.prune();
                     self.media_rates.retain(|_,(time,_)|time.elapsed()<Duration::from_secs(30));
-                    if self.calls.expired() || (self.calls.active.is_some() && !self.bridge.lease_alive()) {self.leave_call();}
+                    if self.calls.active.is_some() && (!self.bridge.lease_alive()
+                        || (!self.bridge.native_call_alive() && self.calls.expired())) {self.leave_call();}
                     self.announce_call();self.publish_media();
                 },
                 event=self.swarm.select_next_some()=>match event {
                     SwarmEvent::NewListenAddr { address,.. }=>{
-                        if let [libp2p::multiaddr::Protocol::Ip4(ip),libp2p::multiaddr::Protocol::Tcp(port)] = address.iter().collect::<Vec<_>>().as_slice() {
-                            if ip.is_loopback() {self.native_tcp_port=*port;self.auto.set_local_listener(*port);}
-                        }
-                        if !address.iter().any(|p|matches!(p,libp2p::multiaddr::Protocol::P2pCircuit)) {
-                            if let Some(ip)=address.iter().find_map(|p|match p {libp2p::multiaddr::Protocol::Ip4(ip)=>Some(std::net::IpAddr::V4(ip)),libp2p::multiaddr::Protocol::Ip6(ip)=>Some(std::net::IpAddr::V6(ip)),_=>None}) {
-                                if !ip.is_unspecified() && self.local_ips.len()<63 {self.local_ips.insert(ip);let _=self.tunnel.set_local_ips(self.local_ips.iter().copied());}
-                            }
-                        }
+                        self.refresh_local_interfaces();
                         let address=network::owned_address(address,self.identity.public().to_peer_id()).to_string();
                         if crypto::validate_address(&address).is_ok() { self.addresses.insert(address); } self.snapshot();
                     },
-                    SwarmEvent::ExpiredListenAddr {address,..}=>{self.addresses.remove(&network::owned_address(address,self.identity.public().to_peer_id()).to_string());},
+                    SwarmEvent::ExpiredListenAddr {address,..}=>{
+                        self.addresses.remove(&network::owned_address(address,self.identity.public().to_peer_id()).to_string());
+                        self.refresh_local_interfaces();
+                    },
                     SwarmEvent::ListenerClosed {listener_id,addresses,..}=>{
                         self.relay_listeners.retain(|_,id|*id!=listener_id);
                         for address in addresses {self.addresses.remove(&network::owned_address(address,self.identity.public().to_peer_id()).to_string());}
+                        self.refresh_local_interfaces();
                         self.snapshot();self.announce_call();
                     },
                     SwarmEvent::ConnectionEstablished { peer_id,connection_id,endpoint,.. }=>{
@@ -886,6 +919,15 @@ impl Engine {
 
 const MAX_LIVE_MESSAGE_IDS: usize = 512;
 
+fn current_listener_ips<'a>(addresses:impl IntoIterator<Item=&'a libp2p::Multiaddr>)->BTreeSet<std::net::IpAddr> {
+    use libp2p::multiaddr::Protocol;
+    let mut ips:BTreeSet<_>=addresses.into_iter().filter(|a|!a.iter().any(|p|matches!(p,Protocol::P2pCircuit)))
+        .filter_map(|a|a.iter().find_map(|p|match p {Protocol::Ip4(ip)=>Some(std::net::IpAddr::V4(ip)),Protocol::Ip6(ip)=>Some(std::net::IpAddr::V6(ip)),_=>None}))
+        .filter(|ip|!ip.is_unspecified()&&!ip.is_multicast()).collect();
+    while ips.len()>63 {ips.pop_last();}
+    ips
+}
+
 fn remember_live_message(ids: &mut VecDeque<String>, id: String) {
     // Called only for a newly inserted signed gossip Message (files included).
     // This bounded process-session hint is not a persistent unread counter.
@@ -942,6 +984,22 @@ mod tests {
         assert_eq!(auto_route_state([AutoRoute::Relayed {relay:"https://relay.example".into()}].iter()),("relay",true));
     }
     #[test]
+    fn listener_expiry_removes_only_departed_interfaces_and_never_admits_relay_ips() {
+        let peer=identity::Keypair::generate_ed25519().public().to_peer_id();
+        let tcp:libp2p::Multiaddr="/ip4/192.0.2.1/tcp/41000".parse().unwrap();
+        let quic:libp2p::Multiaddr="/ip4/192.0.2.1/udp/41000/quic-v1".parse().unwrap();
+        let other:libp2p::Multiaddr="/ip4/198.51.100.1/tcp/42000".parse().unwrap();
+        let relay:libp2p::Multiaddr=format!("/ip4/203.0.113.1/tcp/43000/p2p/{peer}/p2p-circuit").parse().unwrap();
+        let a:std::net::IpAddr="192.0.2.1".parse().unwrap();
+        let b:std::net::IpAddr="198.51.100.1".parse().unwrap();
+        let mut listeners=vec![tcp.clone(),quic.clone(),other.clone(),relay];
+        assert_eq!(current_listener_ips(&listeners),BTreeSet::from([a,b]));
+        listeners.retain(|v|v!=&tcp);assert!(current_listener_ips(&listeners).contains(&a));
+        listeners.retain(|v|v!=&quic);assert_eq!(current_listener_ips(&listeners),BTreeSet::from([b]));
+        listeners.retain(|v|v!=&other);assert!(current_listener_ips(&listeners).is_empty());
+    }
+
+    #[test]
     fn reconnect_batches_do_not_starve_alternative_peer_addresses() {
         let peers:Vec<_>=(0..64).map(|_|identity::Keypair::generate_ed25519().public().to_peer_id()).collect();
         let mut counters=HashMap::new();let mut visited:HashMap<PeerId,BTreeSet<usize>>=HashMap::new();
@@ -994,6 +1052,7 @@ pub fn headless(mut handle: EngineHandle, script: bool) -> Result<()> {
             },
             UiEvent::Notice(message)=>println!("{}",serde_json::json!({"event":"notice","message":message})),
             UiEvent::Saved(path)=>println!("{}",serde_json::json!({"event":"saved","path":path})),
+            UiEvent::OpenCall {owner,..}=>{owner.revoke();println!("{}",serde_json::json!({"event":"notice","message":"Звонок открывается в графическом интерфейсе Volna"}));},
         }
         let _=std::io::stdout().flush();
     }

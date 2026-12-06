@@ -9,6 +9,9 @@ struct Args {
     /// Independent local profile; default: %LOCALAPPDATA%/Volna
     #[arg(long)]
     data_dir: Option<PathBuf>,
+    /// Preload the seeded voice room inside this window; does not join or capture
+    #[arg(long, requires = "data_dir", conflicts_with = "headless")]
+    open_voice: bool,
     /// TCP port (0 selects a free port)
     #[arg(long, default_value_t = 0)]
     port: u16,
@@ -61,7 +64,14 @@ fn run(args: Args) -> anyhow::Result<()> {
     });
     let auto_mode=match args.auto_network.as_deref() {Some("public")=>volna::auto_transport::AutoMode::Public,Some("local")=>volna::auto_transport::AutoMode::Local,_=>volna::auto_transport::AutoMode::Disabled};
     let options=volna::network::Options {relays:args.relay,relay_server:args.relay_server,no_mdns:args.no_mdns,relay_only:args.relay_only,public_addresses:args.public_address,auto_mode,auto_override:args.auto_network.is_some(),auto_relay_only:args.auto_relay_only};
-    let handle = volna::engine::start_with_options(data_dir, args.port,options)?;
+    let mut handle = volna::engine::start_with_options(data_dir.clone(), args.port,options)?;
     if args.headless { volna::engine::headless(handle, args.script) }
-    else { volna::ui::run(handle,args.screenshot).map_err(|e| anyhow::anyhow!("{e}")) }
+    else {
+        // Store has created the profile. Child WebView storage must be absolute.
+        let profile_dir=match std::fs::canonicalize(data_dir) {
+            Ok(path)=>path,
+            Err(error)=>{handle.shutdown();return Err(error.into());}
+        };
+        volna::ui::run(handle,args.screenshot,profile_dir,args.open_voice).map_err(|e| anyhow::anyhow!("{e}"))
+    }
 }

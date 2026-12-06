@@ -129,7 +129,11 @@ def main():
         changed.write_bytes(changed.read_bytes() + b'\nowned modified-file sentinel\n')
         changed_hash = sha(changed)
         unknown = root / 'unknown-owned-test-sentinel.txt'; unknown.write_text('preserve unknown', 'utf-8')
-        run('--uninstall')
+        # A newer manager must interpret all retained payload filenames after
+        # rollback; an older helper may not know newly introduced runtime DLLs.
+        management_setup = alternate or setup
+        run('--uninstall', selected=management_setup)
+        result['uninstallManagerSha256'] = sha(management_setup)
         assert not manifest_path.exists()
         assert sha(changed) == changed_hash and unknown.read_text('utf-8') == 'preserve unknown'
         assert profile_sentinel.read_text('utf-8') == 'owned isolated profile sentinel'

@@ -18,6 +18,7 @@ import { request as httpRequest } from 'node:http';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { networkInterfaces } from 'node:os';
 
 const options = Object.create(null);
 for (let i = 2; i < process.argv.length; i += 2) {
@@ -43,6 +44,8 @@ assert(['local','public','public-relay'].includes(networkScope));
 const expectedMode = networkScope === 'local' ? 'local' : 'public';
 const expectedPath = networkScope === 'local' ? 'direct' : networkScope === 'public-relay' ? 'relay' : null;
 const peers = [];
+const actualLocalIpv4 = new Set(['127.0.0.1', ...Object.values(networkInterfaces()).flat()
+  .filter(info => info?.family === 'IPv4').map(info => info.address)]);
 const checks = [];
 const metrics = {};
 const endpointByPeer = new Map();
@@ -332,7 +335,8 @@ async function startBrowser() {
       const lines = (await readFile(path.join(browserProfile, 'DevToolsActivePort'), 'utf8')).trim().split(/\r?\n/);
       if (/^\d+$/.test(lines[0]) && lines[1]?.startsWith('/devtools/browser/')) return `ws://127.0.0.1:${lines[0]}${lines[1]}`;
     } catch { /* File appears only after the owned browser starts. */ }
-    if (edge.exitCode !== null) throw new Error('Isolated Edge exited before CDP was ready');
+    // On Windows the launcher can exit0 while its UUID-profile browser starts.
+    if (edge.exitCode !== null && edge.exitCode !== 0) throw new Error('Isolated Edge exited before CDP was ready');
     return null;
   }, 20000);
   cdp = await CDP.connect(endpoint);
@@ -343,7 +347,7 @@ function received(stats, remotePeer) {
   return stats.peers?.find(peer => peer.peer === remotePeer && peer.connectionState === 'connected'
     && peer.inboundAudioPackets > 5 && peer.inboundAudioBytes > 0 && peer.inboundVideoPackets > 5
     && peer.pcConfiguration?.iceServersCount === 0 && peer.pcConfiguration?.iceTransportPolicy === 'all'
-    && peer.selectedPair?.remoteAddress === '127.0.0.1' && peer.selectedPair?.remoteProtocol === 'udp'
+    && actualLocalIpv4.has(peer.selectedPair?.remoteAddress) && peer.selectedPair?.remoteProtocol === 'udp'
     && ['camera', 'screen'].every(source => peer.videos?.some(video => video.source === source && video.width > 0 && video.height > 0
       && video.readyState >= 2 && video.trackState === 'live')));
 }
@@ -438,7 +442,7 @@ async function main() {
   metrics.media = { alice: summary(statsA), bob: summary(statsB) };
   metrics.tunnelFlow = { beforeAlice: beforeTunnelA, beforeBob: beforeTunnelB,
     afterAlice: tunnelCounters(a), afterBob: tunnelCounters(b) };
-  checks.push('Real audio/camera/screen RTP decodes bidirectionally through loopback UDP proxies while automatic-route tunnel counters grow by more than 8192 payload bytes in both directions');
+  checks.push('Real audio/camera/screen RTP decodes bidirectionally through owned local UDP proxies while automatic-route tunnel counters grow by more than 8192 payload bytes in both directions');
   assert.equal(cdp.exceptions, 0, 'Media panel must have no uncaught script exceptions');
   const screenshot = path.join(artifactRoot, 'volna-auto-invite-media.png');
   await cdp.screenshot(pageB, screenshot);

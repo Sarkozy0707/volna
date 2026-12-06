@@ -5,10 +5,14 @@
   const token = fragment.get("token") || "";
   const initialRoom = fragment.get("room") || "";
   const initialChannel = fragment.get("channel") || "";
+  const embeddedMode = fragment.get("embedded") === "1";
+  const embeddedClient = fragment.get("client") || "";
+  const validEmbeddedClient = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(embeddedClient);
+  document.documentElement.dataset.host = embeddedMode ? "embedded" : "browser";
   const syntheticMode = new URLSearchParams(location.search).get("test") === "1";
   // The token stays only in this closure. Remove it from the visible/history URL.
   history.replaceState(null, "", location.pathname + location.search);
-  const clientId = crypto.randomUUID();
+  const clientId = embeddedMode ? (validEmbeddedClient ? embeddedClient : "") : crypto.randomUUID();
   const MAX_REMOTE_PEERS = 7;
   const SOURCE_ORDER = ["audio", "camera", "screen"];
   const $ = (id) => document.getElementById(id);
@@ -22,6 +26,18 @@
     "capture-description", "mic-button", "deafen-button", "camera-button", "screen-button",
     "leave-button", "media-route-select", "route-save", "route-description", "route-badge", "route-help", "fallback-p2p",
   ].map((id) => [id, $(id)]));
+
+  if (embeddedMode) {
+    // Move the existing controls, preserving all listeners/state and device choices.
+    const actions = $("embedded-join-actions");
+    actions.append(ui["join-button"]);
+    const consent = document.querySelector(".permission-note");
+    if (consent) actions.append(consent);
+    const settings = document.querySelector(".sidebar-settings");
+    if (settings) $("embedded-device-settings").append(settings);
+    $("empty-state").querySelector("h2").textContent = "Ваша голосовая комната";
+    $("empty-state").querySelector("h2 + p").textContent = "Нажмите «Войти», когда будете готовы. Можно подключиться первым и ждать друзей.";
+  }
 
   let attached = false;
   let panelReady = false;
@@ -124,7 +140,7 @@
 
   async function attach(force = false) {
     if (attaching || stopped) return;
-    if (!token || token.length > 2048) {
+    if (!token || token.length > 2048 || (embeddedMode && !validEmbeddedClient)) {
       setBridgeLabel("Нет токена локальной панели", false, true);
       notice("Откройте медиапанель кнопкой в приложении Volna. Доступ выдаётся только по локальной ссылке.");
       return;
@@ -218,8 +234,13 @@
   async function refreshState() {
     const expectedGeneration = generation;
     const expectedControls = controlsRevision;
+    // Join increments generation before awaiting its native acknowledgement.
+    // A GET started while that join waits can still contain call:null. Bind the
+    // response to the exact call observed at request start as well, so it cannot
+    // tear down the newly acknowledged session (or restore a replaced one).
+    const expectedCall = call;
     const next = await api("/api/state");
-    if (!attached || stopped || generation !== expectedGeneration) return;
+    if (!attached || stopped || generation !== expectedGeneration || call !== expectedCall) return;
     if (!next || typeof next.peer !== "string" || !Array.isArray(next.rooms)) throw new Error("Ядро вернуло неизвестный формат состояния.");
     view = next;
     if (call && (!view.call || view.call.session !== call.session)) {
@@ -1069,7 +1090,7 @@
     ui["room-select"].disabled = Boolean(call || joining);
     ui["channel-select"].disabled = Boolean(call || joining);
     ui["join-button"].disabled = !attached || !panelReady || joining || Boolean(call) || !selectedChannel;
-    setButtonLabel("join-button", joining ? "Подключаемся…" : call ? "Вы в комнате" : "Подключиться к комнате");
+    setButtonLabel("join-button", joining ? "Подключаемся…" : call ? "Вы в комнате" : embeddedMode ? "Войти" : "Подключиться к комнате");
     const activeRoom = rooms.find((item) => item.id === call?.room);
     const activeChannel = activeRoom?.channels?.find((item) => item.id === call?.channel);
     ui["call-title"].textContent = call ? activeChannel?.name || "Голосовой канал" : "Соберите своих людей";

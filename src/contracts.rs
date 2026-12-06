@@ -90,8 +90,8 @@ pub enum Command {
     LeaveVoice,
     SetMute(bool),
     SetDeafen(bool),
-    OpenCall { room_id:String,channel_id:String },
-    Media { command:crate::calls::MediaCommand,reply:tokio::sync::oneshot::Sender<Result<serde_json::Value,String>> },
+    OpenCall { request_id:uuid::Uuid,room_id:String,channel_id:String },
+    Media { authority:crate::media_bridge::MediaAuthority,command:crate::calls::MediaCommand,reply:tokio::sync::oneshot::Sender<Result<serde_json::Value,String>> },
     Dial { address: String },
     ConfigureNetwork {relays:Vec<String>},
     ImportNetwork {profile:String},
@@ -102,7 +102,10 @@ pub enum Command {
 }
 
 #[derive(Clone, Debug)]
-pub enum UiEvent { Snapshot(ViewState), Notice(String), Saved(PathBuf) }
+pub enum UiEvent {
+    Snapshot(ViewState), Notice(String), Saved(PathBuf),
+    OpenCall { request_id:uuid::Uuid,room_id: String, channel_id: String, url: String, owner: crate::media_bridge::NativeHostLease },
+}
 
 pub struct EngineHandle {
     pub commands: tokio::sync::mpsc::Sender<Command>,

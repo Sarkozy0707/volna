@@ -8,7 +8,7 @@ try {
     if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $env:LOCALAPPDATA 'VolnaBuild\target' }
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         $portableRust = if ($env:VOLNA_TOOLCHAIN) { $env:VOLNA_TOOLCHAIN } else { 'D:\SocialLeadRustBuild\toolchain\bin' }
-        if (-not (Test-Path -LiteralPath (Join-Path $portableRust 'cargo.exe'))) { throw 'Install trusted Rust 1.92.0 or set VOLNA_TOOLCHAIN to its bin directory (MSRV 1.91).' }
+        if (-not (Test-Path -LiteralPath (Join-Path $portableRust 'cargo.exe'))) { throw 'Install trusted Rust 1.92.0 or set VOLNA_TOOLCHAIN to its bin directory (MSRV 1.92).' }
         $env:PATH = $portableRust + ';' + $env:PATH
     }
     if ($env:VOLNA_MINGW) { $env:PATH = $env:VOLNA_MINGW + ';' + $env:PATH }
@@ -16,5 +16,7 @@ try {
     if ($Test) { & cargo test --release --locked; if ($LASTEXITCODE -ne 0) { throw 'Tests failed' } }
     & cargo build --release --locked --bin volna
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+    $cargoCache = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    & (Join-Path $PSScriptRoot 'stage_webview2_loader.ps1') -CargoHome $cargoCache -Output (Join-Path $env:CARGO_TARGET_DIR 'release') | Out-Null
     Write-Output (Join-Path $env:CARGO_TARGET_DIR 'release\volna.exe')
 } finally { Pop-Location }

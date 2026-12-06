@@ -5,7 +5,7 @@
 use std::{
     collections::VecDeque,
     net::{Ipv4Addr, SocketAddr, TcpListener},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -45,6 +45,26 @@ pub struct Bridge {
     inner: Arc<Inner>,
 }
 
+/// Native UI ownership, never accepted from an HTTP request. The renderer gets
+/// only its client ID; only the UI-held Arc can keep that client alive when its
+/// timers are throttled. Process failure/close revokes the flag immediately.
+#[derive(Clone, Debug)]
+pub struct NativeHostLease {
+    pub client_id: Uuid,
+    pub alive: Arc<AtomicBool>,
+}
+impl NativeHostLease {
+    pub fn revoke(&self) { self.alive.store(false, Ordering::Release); }
+}
+
+/// Constructed only at the bridge boundary, never deserialized from a client.
+/// Rechecked on the engine thread so an already queued command cannot outlive
+/// a takeover, native close, or a later attachment using the same client UUID.
+#[derive(Debug)]
+pub struct MediaAuthority { kind: AuthorityKind }
+#[derive(Debug)]
+enum AuthorityKind { Active { client: Uuid, epoch: Uuid }, Switching { ticket: Uuid } }
+
 struct Inner {
     address: SocketAddr,
     host: String,
@@ -69,6 +89,8 @@ struct QueuedEvent {
 struct Data {
     view: Value,
     lease: Option<Lease>,
+    native_owner: Option<(Uuid, Weak<AtomicBool>)>,
+    epoch: Uuid,
     cursor: u64,
     events: VecDeque<QueuedEvent>,
     event_bytes: usize,
@@ -84,6 +106,8 @@ impl Default for Data {
                 "status":"Медиапанель подключается к локальному узлу"
             }),
             lease: None,
+            native_owner: None,
+            epoch: Uuid::new_v4(),
             cursor: 0,
             events: VecDeque::new(),
             event_bytes: 0,
@@ -92,10 +116,23 @@ impl Default for Data {
 }
 
 impl Data {
+    fn native_alive(&self, client: Uuid) -> bool {
+        self.native_owner.as_ref().is_some_and(|(id, owner)| *id == client
+            && owner.upgrade().is_some_and(|alive| alive.load(Ordering::Acquire)))
+    }
+
+    fn client_alive(&self, client: Uuid, seen: Instant, now: Instant) -> bool {
+        if self.native_owner.is_some() {
+            self.native_alive(client)
+        } else { now.saturating_duration_since(seen) < LEASE_TTL }
+    }
+
     fn touch_client(&mut self, client: Uuid, now: Instant) -> ApiResult<()> {
+        let valid = matches!(&self.lease, Some(Lease::Active { client: active, seen })
+            if *active == client && self.client_alive(client, *seen, now));
         match self.lease.as_mut() {
             Some(Lease::Active { client: active, seen })
-                if *active == client && now.saturating_duration_since(*seen) < LEASE_TTL =>
+                if *active == client && valid =>
             {
                 *seen = now;
                 Ok(())
@@ -123,6 +160,7 @@ impl Data {
     }
 
     fn reset_events(&mut self) {
+        self.epoch = Uuid::new_v4();
         self.events.clear();
         self.event_bytes = 0;
         self.add_event(json!({"type":"reset"}), 16);
@@ -149,6 +187,34 @@ impl Data {
 }
 
 impl Bridge {
+    pub fn authorize_command(&self, authority:&MediaAuthority, command:&MediaCommand)->bool {
+        let Ok(data)=self.inner.data.lock() else {return false;};
+        match authority.kind {
+            AuthorityKind::Active {client,epoch} => epoch==data.epoch && matches!(&data.lease,
+                Some(Lease::Active {client:current,seen}) if *current==client && data.client_alive(client,*seen,Instant::now())),
+            AuthorityKind::Switching {ticket} => matches!(command,MediaCommand::Leave)
+                && matches!(&data.lease,Some(Lease::Switching {ticket:current}) if *current==ticket),
+        }
+    }
+
+    pub fn native_host(&self) -> Result<NativeHostLease> {
+        let owner = NativeHostLease { client_id: Uuid::new_v4(), alive: Arc::new(AtomicBool::new(true)) };
+        let mut data = self.inner.data.lock().map_err(|_| anyhow::anyhow!("Медиаядро недоступно"))?;
+        if let Some((_, previous)) = &data.native_owner {
+            if let Some(previous) = previous.upgrade() { previous.store(false, Ordering::Release); }
+        }
+        // A native Open action is an explicit move to this UI-owned panel.
+        data.lease = None;
+        data.native_owner = Some((owner.client_id, Arc::downgrade(&owner.alive)));
+        data.reset_events();
+        Ok(owner)
+    }
+
+    pub fn native_call_alive(&self) -> bool {
+        let Ok(data) = self.inner.data.lock() else { return false };
+        matches!(&data.lease, Some(Lease::Active {client, ..}) if data.native_alive(*client))
+    }
+
     pub fn new() -> Result<(Self, TcpListener)> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .context("Не удалось открыть локальную медиапанель")?;
@@ -203,7 +269,7 @@ impl Bridge {
 
     pub fn lease_alive(&self) -> bool {
         let Ok(data) = self.inner.data.lock() else { return false };
-        matches!(&data.lease, Some(Lease::Active { seen, .. }) if seen.elapsed() < LEASE_TTL)
+        matches!(&data.lease, Some(Lease::Active { client, seen }) if data.client_alive(*client, *seen, Instant::now()))
     }
 
     fn touch_client(&self, client: Uuid) -> ApiResult<()> {
@@ -402,8 +468,13 @@ fn enqueue_error<T>(error: mpsc::error::TrySendError<T>) -> ApiError {
 
 fn reserve_attach(state: &HttpState, input: AttachInput) -> ApiResult<AttachPlan> {
     let mut data = state.bridge.inner.data.lock().map_err(|_| ApiError::unavailable())?;
+    // Once the native UI owns this bridge it accepts only its exact live client.
+    // An obsolete renderer must not reattach with a new UUID/TTL after revoke.
+    if data.native_owner.is_some() && !data.native_alive(input.client_id) { return Err(ApiError::conflict()); }
+    let active_alive = matches!(&data.lease, Some(Lease::Active {client, seen})
+        if data.client_alive(*client, *seen, Instant::now()));
     if let Some(Lease::Active { client, seen }) = &mut data.lease {
-        if seen.elapsed() < LEASE_TTL {
+        if active_alive {
             if *client == input.client_id {
                 *seen = Instant::now();
                 return Ok(AttachPlan::AlreadyActive);
@@ -417,9 +488,10 @@ fn reserve_attach(state: &HttpState, input: AttachInput) -> ApiResult<AttachPlan
     let (reply, result) = oneshot::channel();
     // try_send and lease revocation share the same short critical section as
     // command validation. A pre-takeover command cannot be enqueued after Leave.
-    state.commands.try_send(Command::Media { command: MediaCommand::Leave, reply })
-        .map_err(enqueue_error)?;
     let ticket = Uuid::new_v4();
+    let authority = MediaAuthority {kind:AuthorityKind::Switching {ticket}};
+    state.commands.try_send(Command::Media { authority, command: MediaCommand::Leave, reply })
+        .map_err(enqueue_error)?;
     data.lease = Some(Lease::Switching { ticket });
     drop(data);
     state.bridge.inner.changed.notify_waiters();
@@ -449,6 +521,7 @@ async fn attach(State(state): State<HttpState>, input: std::result::Result<Json<
                 if !matches!(&data.lease, Some(Lease::Switching { ticket: active }) if *active == ticket) {
                     return Err(ApiError::conflict());
                 }
+                if data.native_owner.is_some() && !data.native_alive(client) { return Err(ApiError::conflict()); }
                 data.lease = if result.is_ok() { Some(Lease::Active { client, seen: Instant::now() }) } else { None };
                 data.reset_events();
             }
@@ -496,7 +569,8 @@ async fn command(State(state): State<HttpState>, headers: HeaderMap, input: std:
     {
         let mut data = state.bridge.inner.data.lock().map_err(|_| ApiError::unavailable())?;
         data.touch_client(client, Instant::now())?;
-        state.commands.try_send(Command::Media { command, reply }).map_err(enqueue_error)?;
+        let authority = MediaAuthority {kind:AuthorityKind::Active {client,epoch:data.epoch}};
+        state.commands.try_send(Command::Media { authority, command, reply }).map_err(enqueue_error)?;
     }
     let result = backend_result(result).await;
     // A force takeover may have happened while the engine processed a command.
@@ -553,6 +627,84 @@ mod tests {
         assert!(data.touch_client(Uuid::new_v4(), now).is_err());
         assert!(data.touch_client(client, now + LEASE_TTL).is_err());
         assert!(data.touch_client(client, now).is_ok());
+    }
+
+    #[test]
+    fn native_owner_survives_renderer_timer_pause_but_not_revocation_or_drop() {
+        let bridge = test_bridge();
+        let owner = bridge.native_host().unwrap();
+        let now = Instant::now();
+        {
+            let mut data = bridge.inner.data.lock().unwrap();
+            data.lease = Some(Lease::Active {client:owner.client_id, seen:now});
+            assert!(data.touch_client(owner.client_id, now+Duration::from_secs(120)).is_ok());
+            assert!(data.touch_client(Uuid::new_v4(), now+Duration::from_secs(121)).is_err());
+        }
+        assert!(bridge.native_call_alive());
+        owner.revoke();
+        assert!(!bridge.lease_alive());
+        assert!(bridge.touch_client(owner.client_id).is_err());
+
+        let replacement = bridge.native_host().unwrap();
+        bridge.inner.data.lock().unwrap().lease = Some(Lease::Active {client:replacement.client_id,seen:now});
+        assert!(bridge.native_call_alive());
+        drop(replacement);
+        assert!(!bridge.lease_alive());
+    }
+
+    #[test]
+    fn queued_commands_are_revoked_by_takeover_native_close_and_same_id_reattach() {
+        let bridge=test_bridge();let first=bridge.native_host().unwrap();
+        let old={let mut data=bridge.inner.data.lock().unwrap();
+            data.lease=Some(Lease::Active {client:first.client_id,seen:Instant::now()});
+            MediaAuthority {kind:AuthorityKind::Active {client:first.client_id,epoch:data.epoch}}};
+        let join=MediaCommand::Join {room:"room".into(),channel:"voice".into()};
+        assert!(bridge.authorize_command(&old,&join));
+        first.revoke();assert!(!bridge.authorize_command(&old,&join));
+        assert!(!bridge.authorize_command(&old,&MediaCommand::Leave));
+        let second=bridge.native_host().unwrap();
+        {let mut data=bridge.inner.data.lock().unwrap();data.lease=Some(Lease::Active {client:second.client_id,seen:Instant::now()});}
+        assert!(!bridge.authorize_command(&old,&join));
+        let active={let data=bridge.inner.data.lock().unwrap();MediaAuthority {kind:AuthorityKind::Active {client:second.client_id,epoch:data.epoch}}};
+        assert!(bridge.authorize_command(&active,&join));
+        bridge.inner.data.lock().unwrap().reset_events();
+        assert!(!bridge.authorize_command(&active,&join));
+        let ticket=Uuid::new_v4();let leave=MediaAuthority {kind:AuthorityKind::Switching {ticket}};
+        bridge.inner.data.lock().unwrap().lease=Some(Lease::Switching {ticket});
+        assert!(bridge.authorize_command(&leave,&MediaCommand::Leave));
+        assert!(!bridge.authorize_command(&leave,&join));
+        bridge.native_host().unwrap();assert!(!bridge.authorize_command(&leave,&MediaCommand::Leave));
+    }
+
+    #[test]
+    fn retired_or_revoked_native_renderer_cannot_acquire_a_new_attachment() {
+        let bridge=test_bridge();let first=bridge.native_host().unwrap();let second=bridge.native_host().unwrap();
+        let (commands,mut receiver)=mpsc::channel(4);
+        let state=HttpState {bridge:bridge.clone(),commands,slots:Arc::new(Semaphore::new(32))};
+        for client_id in [first.client_id,Uuid::new_v4()] {
+            assert!(reserve_attach(&state,AttachInput {client_id,force:true}).is_err());
+        }
+        assert!(receiver.try_recv().is_err());second.revoke();
+        assert!(reserve_attach(&state,AttachInput {client_id:second.client_id,force:true}).is_err());
+        drop(second);assert!(reserve_attach(&state,AttachInput {client_id:Uuid::new_v4(),force:true}).is_err());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn paused_native_panel_cannot_be_silently_taken_over_or_revive_old_owner() {
+        let bridge = test_bridge();
+        let first = bridge.native_host().unwrap();
+        let past = Instant::now()-Duration::from_secs(120);
+        bridge.inner.data.lock().unwrap().lease = Some(Lease::Active {client:first.client_id,seen:past});
+        let (commands, mut receiver) = mpsc::channel(2);
+        let state = HttpState {bridge:bridge.clone(),commands,slots:Arc::new(Semaphore::new(32))};
+        assert!(reserve_attach(&state, AttachInput {client_id:Uuid::new_v4(),force:false}).is_err());
+        assert!(receiver.try_recv().is_err());
+        let second = bridge.native_host().unwrap();
+        assert!(!first.alive.load(Ordering::Acquire));
+        assert!(bridge.touch_client(first.client_id).is_err());
+        bridge.inner.data.lock().unwrap().lease=Some(Lease::Active {client:second.client_id,seen:Instant::now()});
+        assert!(bridge.touch_client(second.client_id).is_ok());
     }
 
     #[test]

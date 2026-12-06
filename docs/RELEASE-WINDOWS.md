@@ -1,8 +1,8 @@
-# Windows0.5.0 packaging contract
+# Windows0.6.0 packaging contract
 
-Release tag: `v0.5.0-alpha.1` (prerelease). Cargo/application/installer version:
-`0.5.0`. Final assets: `Volna-Setup-0.5.0-windows-x64.exe`,
-`Volna-0.5.0-windows-x64.zip`, `SHA256SUMS.txt`. Neither binary is signed.
+Release tag: `v0.6.0-alpha.1` (prerelease). Cargo/application/installer version:
+`0.6.0`. Final assets: `Volna-Setup-0.6.0-windows-x64.exe`,
+`Volna-0.6.0-windows-x64.zip`, `SHA256SUMS.txt`. Neither binary is signed.
 Publication is the coordinator's explicit final action; packaging does not publish.
 
 ## Trusted inputs and commands
@@ -40,7 +40,7 @@ cargo build --release --locked --offline --features installer --bin volna-setup
 
 Without this generated payload the setup binary compiles for unit checks, but
 installation explicitly fails. Never distribute that empty check binary. The
-payload consists only of fixed flat files: `volna.exe`, user documentation, license
+payload consists only of fixed flat files: `volna.exe`, the exact Microsoft SDK x64 `WebView2Loader.dll`, user documentation, license
 index/full notices/covered source archive and SHA-256 list. Package assembly fails
 for unrecognized non-system PE imports, rather than producing a broken one-file
 installer or silently copying unlicensed runtime DLLs.
@@ -87,7 +87,7 @@ only create a new empty directory or reopen this installer's checked manifest.
 Add owned test sentinels as unknown/modified files and assert they remain after
 uninstall; preserve a separate profile sentinel. Verify manifest traversal, unknown
 product, reparse ancestors, changed EXE, running-app failure, install/reinstall,
-distinct-version activation/previous/rollback and no DLL requirement. Do not delete
+distinct-version activation/previous/rollback and the pinned WebView2 loader requirement. Do not delete
 test artifacts recursively without separately checking resolved absolute targets.
 
 Actual production KnownFolder/HKCU/COM start-menu/desktop behavior, unsigned launch
@@ -99,3 +99,5 @@ setup/app hashes, OS/toolchain, methods and outcomes before public distribution.
 workflow. It performs no automatic tool installation, account setup, signing or
 publication. Configure the four `VOLNA_RELEASE_*` repository variables with trusted
 local paths if this workflow is adopted; no such runner is claimed to exist.
+
+The x64 loader SHA-256 is `86545b66cdb0603bc26b626fb9ad610cb6e71f28d468f5ea66df23b03dda96d5` (Microsoft WebView2 SDK1.0.3800.47). stage_webview2_loader.ps1 verifies exact bytes and Microsoft Authenticode. Both SDK LICENSE and NOTICE are preserved. WebView2 Runtime itself is not bundled or installed automatically.

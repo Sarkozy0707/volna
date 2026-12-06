@@ -410,3 +410,32 @@ button, select, summary { touch-action: manipulation; }
 :root[data-theme="daylight"] .person-card .avatar::before{background:#a5c9b0;border:0;box-shadow:none}
 :root[data-theme="daylight"] .person-card:nth-child(3n+2) .avatar::before{background:#c9badb;border:0;box-shadow:none}
 :root[data-theme="daylight"] .person-card:nth-child(3n+3) .avatar::before{background:#d1bea0;border:0;box-shadow:none}
+
+
+/* Native child surface: eframe owns communities/channels/profile navigation. */
+:root[data-host="embedded"] .app-shell { display:block; min-height:100vh; }
+:root[data-host="embedded"] .community-rail,
+:root[data-host="embedded"] .sidebar { display:none; }
+:root[data-host="embedded"] .main-panel { min-width:0; width:100%; padding:16px 18px 0; }
+:root[data-host="embedded"] .topbar { gap:12px; margin-bottom:16px; }
+:root[data-host="embedded"] .call-heading { display:none; }
+:root[data-host="embedded"] .header-badges { width:100%; max-width:100%; justify-content:space-between; }
+:root[data-host="embedded"] .empty-state { padding:24px 12px 32px; min-height:0; }
+:root[data-host="embedded"] .empty-signal { max-height:105px; }
+:root[data-host="embedded"] .empty-state h2 { font-size:28px; }
+.embedded-join-actions:empty, #embedded-device-settings:empty { display:none; }
+:root[data-host="embedded"] .embedded-join-actions { display:flex; flex-direction:column; align-items:center; gap:12px; margin-top:22px; }
+:root[data-host="embedded"] .embedded-join-actions .join-button { width:min(100%,260px); margin:0; }
+:root[data-host="embedded"] .embedded-join-actions .permission-note { margin:0; font-size:12px; }
+:root[data-host="embedded"] #embedded-device-settings .sidebar-settings { display:block; margin:0 0 12px; padding:0; }
+:root[data-host="embedded"] #embedded-device-settings .settings-content { max-width:680px; }
+:root[data-host="embedded"] .diagnostics { margin-top:16px; }
+:root[data-host="embedded"] .call-controls { position:sticky; bottom:0; }
+@media(max-width:680px) {
+  :root[data-host="embedded"] .main-panel { padding:12px 8px 0; }
+  :root[data-host="embedded"] .topbar { flex-direction:column; align-items:stretch; }
+  :root[data-host="embedded"] .header-badges { max-width:none; flex-wrap:wrap; gap:8px; }
+  :root[data-host="embedded"] #call-workspace[data-layout="share"] { display:flex; }
+  :root[data-host="embedded"] #call-workspace[data-layout="share"] .people-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  :root[data-host="embedded"] .room-view-hint { display:none; }
+}

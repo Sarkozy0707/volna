@@ -19,7 +19,7 @@ packages are listed separately, not asserted to be linked. The bundle generator
 fails on a missing license text or changed crate checksum. Some published workspace
 crates omit root license texts; pinned upstream texts are stored under
 `installer/upstream-licenses`, with exact `.cargo_vcs_info` commit and source URL.
-Eleven crates with an unambiguous MIT/MIT-alternative declaration have no available
+Some crates with an unambiguous MIT/MIT-alternative declaration have no available
 component-specific LICENSE text. Their records explicitly say
 `standardTermsFromDeclaredSpdx`: canonical SPDX MIT terms are supplied, exact
 published manifest/authors/source notices are retained in the included `.crate`
@@ -39,10 +39,12 @@ the release is intended to contain no separate GNU runtime DLLs. Statically link
 runtime notices are still supplied: GCC GPLv3 plus Runtime Library Exception3.1,
 MinGW-w64 runtime copyright/license texts and winpthreads notices. Text provenance
 and hashes are recorded in `installer/runtime-notices/SOURCES.json`.
-Windows system DLLs, Microsoft Edge and build tools themselves are not redistributed.
+Windows system DLLs, Microsoft WebView2 Runtime and build tools themselves are not redistributed.
 
-WebRTC is provided by the already-installed Edge browser, opened with a separate
-Volna media profile. It is not downloaded by the installer. Media HTML/CSS/JS and
+Calls use wry0.58.2 and webview2-com/sys0.39.1 to embed the installed WebView2 Runtime.
+The x64 WebView2Loader.dll from Microsoft SDK1.0.3800.47 is redistributed under its
+included SDK LICENSE/NOTICE; its pinned SHA-256 is listed in RELEASE-WINDOWS.md.
+The Runtime is not downloaded or installed by Volna. Media HTML/CSS/JS and
 the Volna icon are project assets, with no CDN/remote asset dependency. Native
 linking does not turn the entire project into the license of one dependency.
 

@@ -2,6 +2,10 @@ use crate::contracts::{
     Appearance, ChannelKind, ChannelView, Command, EngineHandle, MessageView, Role, RoomView, UiEvent, ViewState,
 };
 use crate::presentation::UnreadTracker;
+use crate::media_bridge::NativeHostLease;
+use std::{path::PathBuf, sync::atomic::Ordering};
+#[cfg(windows)]
+use crate::embedded_media::EmbeddedCall;
 #[path = "ui_artwork.rs"]
 mod artwork;
 use artwork::{Icon, draw_icon, draw_wave};
@@ -46,10 +50,11 @@ impl Palette {
     }
 }
 
-pub fn run(handle: EngineHandle, screenshot: Option<std::path::PathBuf>) -> eframe::Result<()> {
+pub fn run(handle: EngineHandle, screenshot: Option<PathBuf>, profile_dir: PathBuf, open_voice: bool) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
+            .with_maximized(true)
             .with_min_inner_size([800.0, 560.0])
             .with_icon(window_icon()),
         renderer: eframe::Renderer::Glow,
@@ -61,7 +66,7 @@ pub fn run(handle: EngineHandle, screenshot: Option<std::path::PathBuf>) -> efra
         Box::new(move |cc| {
             configure_fonts(&cc.egui_ctx);
             configure_theme(&cc.egui_ctx, Appearance::Signal);
-            let mut app=VolnaApp::new(handle); app.screenshot=screenshot;
+            let mut app=VolnaApp::new(handle,profile_dir,open_voice); app.screenshot=screenshot;
             Ok(Box::new(app))
         }),
     )
@@ -149,8 +154,30 @@ struct PendingNetworkImport {
     expected_relays: Vec<String>, before: String, edit_revision: u64, started: std::time::Instant,
 }
 
+// The only strong native lease lives with its child WebView on the UI thread.
+struct NativeCallSurface {
+    room: String, channel: String, owner: NativeHostLease, pending_url: Option<String>,
+    #[cfg(windows)]
+    host: Option<EmbeddedCall>,
+    visible: bool, last_bounds: Option<(i32,i32,u32,u32)>,
+}
+impl Drop for NativeCallSurface {
+    fn drop(&mut self) { self.owner.revoke(); }
+}
+struct PendingCall { request_id: uuid::Uuid, room: String, channel: String, started: std::time::Instant }
+
 struct VolnaApp {
     handle: EngineHandle,
+    profile_dir: PathBuf,
+    open_voice_requested: bool,
+    native_call: Option<NativeCallSurface>,
+    pending_call: Option<PendingCall>,
+    preload_attempted: BTreeSet<(String,String)>,
+    call_error: Option<String>,
+    audio_check: crate::audio_check::AudioCheck,
+    audio_view: crate::audio_check::CheckView,
+    local_test: crate::local_test::LocalTest,
+    local_test_status: Option<String>,
     state: ViewState,
     selected_room: Option<String>,
     selected_channel: Option<String>,
@@ -197,9 +224,19 @@ struct VolnaApp {
 }
 
 impl VolnaApp {
-    fn new(handle: EngineHandle) -> Self {
+    fn new(handle: EngineHandle, profile_dir: PathBuf, open_voice: bool) -> Self {
         let app = Self {
             handle,
+            local_test: crate::local_test::LocalTest::new(profile_dir.clone()),
+            profile_dir,
+            open_voice_requested: open_voice,
+            native_call: None,
+            pending_call: None,
+            preload_attempted: BTreeSet::new(),
+            call_error: None,
+            audio_check: crate::audio_check::AudioCheck::new(),
+            audio_view: crate::audio_check::CheckView::default(),
+            local_test_status: None,
             state: ViewState::default(),
             selected_room: None,
             selected_channel: None,
@@ -316,11 +353,34 @@ impl VolnaApp {
                     if self.pending_network_import.is_none() && !self.relay_input_dirty {self.relay_input=state.network.relays.join("\n");}
                     self.state=state;
                     self.repair_selection();
+                    if self.open_voice_requested && !self.state.local_peer.is_empty() {
+                        self.open_voice_requested=false;
+                        if self.state.rooms.len()==1 {
+                            let target=self.state.rooms.first().and_then(|r|r.channels.iter().find(|c|c.kind==ChannelKind::Voice).map(|c|(r.id.clone(),c.id.clone())));
+                            if let Some((room,channel))=target {self.navigate(room,channel);}
+                        }
+                    }
                 }
                 Ok(UiEvent::Notice(message)) => {
                     self.pending_network_import=None;
                     // A transport warning is not a correlated form/message outcome.
                     self.notice=Some(message);
+                }
+                Ok(UiEvent::OpenCall{request_id,room_id,channel_id,url,owner}) => {
+                    // Revoked events may be queued behind a replacement; never leave its newer call.
+                    if !owner.alive.load(Ordering::Acquire) { continue; }
+                    let expected=self.pending_call.as_ref().is_some_and(|p|p.request_id==request_id&&p.room==room_id&&p.channel==channel_id);
+                    if !expected {owner.revoke();continue;}
+                    self.pending_call=None;
+                    // Engine already left the previous session before issuing this new lease.
+                    self.native_call=None;
+                    self.call_error=None;
+                    self.native_call=Some(NativeCallSurface{
+                        room:room_id,channel:channel_id,owner,pending_url:Some(url),
+                        #[cfg(windows)]
+                        host:None,
+                        visible:false,last_bounds:None,
+                    });
                 }
                 Ok(UiEvent::Saved(path)) => self.notice=Some(format!("Файл сохранён: {}",path.display())),
                 Err(TryRecvError::Empty) => break,
@@ -329,10 +389,15 @@ impl VolnaApp {
                         self.pending_network_import=None;self.pending_room=None;self.pending_drafts.clear();
                         self.notice=Some("Ядро остановлено. Черновики остаются в открытом окне; скопируйте их перед перезапуском.".into());
                         self.disconnected=true;
+                        self.pending_call=None;self.native_call=None;
                     }
                     break;
                 }
             }
+        }
+        if self.pending_call.as_ref().is_some_and(|p|p.started.elapsed()>Duration::from_secs(15)) {
+            self.pending_call=None;
+            self.call_error=Some("Комната не открылась вовремя. Повторите открытие; устройства не включены.".into());
         }
         // Timers run independently of snapshot arrival. Timeout never cancels core work.
         if self.pending_room.as_ref().is_some_and(|p|p.started.elapsed()>Duration::from_secs(12)) {
@@ -346,6 +411,118 @@ impl VolnaApp {
         if self.edit.as_ref().is_some_and(|e|e.submitted.as_ref().is_some_and(|(_,at)|at.elapsed()>Duration::from_secs(12))) {
             if let Some(edit)=self.edit.as_mut(){edit.submitted=None;}
             self.notice=Some("Изменение ещё не подтверждено. Текст оставлен в редакторе; проверьте историю перед повтором.".into());
+        }
+    }
+
+    fn request_call(&mut self,room:String,channel:String) {
+        if self.pending_call.is_some() {return;}
+        if self.native_call.as_ref().is_some_and(|s|s.room==room&&s.channel==channel&&s.owner.alive.load(Ordering::Acquire)) {
+            self.navigate(room,channel);return;
+        }
+        self.preload_attempted.insert((room.clone(),channel.clone()));
+        let request_id=uuid::Uuid::new_v4();
+        if self.send(Command::OpenCall{request_id,room_id:room.clone(),channel_id:channel.clone()}) {
+            self.pending_call=Some(PendingCall{request_id,room,channel,started:std::time::Instant::now()});
+            self.call_error=None;
+        }
+    }
+
+    fn leave_native_call(&mut self) {
+        self.pending_call=None;
+        self.native_call=None; // Revoke and destroy child before asking core to leave.
+        self.call_error=None;
+        self.send(Command::LeaveVoice);
+    }
+
+    fn poll_native_call(&mut self) {
+        #[cfg(windows)]
+        let failed=self.native_call.as_ref().and_then(|s|s.host.as_ref()).and_then(|h|h.take_failure());
+        #[cfg(not(windows))]
+        let failed:Option<String>=None;
+        if let Some(error)=failed {
+            self.native_call=None;
+            self.call_error=Some(error);
+            if self.pending_call.is_none() {self.send(Command::LeaveVoice);}
+        } else if self.native_call.as_ref().is_some_and(|s|!s.owner.alive.load(Ordering::Acquire)) {
+            // A newer core owner may have revoked this one. Do not leave that newer session.
+            self.native_call=None;
+        }
+    }
+
+    fn sync_native_call(&mut self,ctx:&egui::Context,frame:&eframe::Frame,bounds:Option<egui::Rect>) {
+        #[cfg(windows)]
+        {
+            let Some(surface)=self.native_call.as_mut() else {return;};
+            if !surface.owner.alive.load(Ordering::Acquire) {return;}
+            let bounds=bounds.map(|r|r.intersect(ctx.content_rect())).filter(|r|r.width()>1.0&&r.height()>1.0);
+            let mut error=None;
+            if let Some(rect)=bounds {
+                let scale=ctx.pixels_per_point();
+                let physical=((rect.left()*scale).round().max(0.0) as i32,
+                    (rect.top()*scale).round().max(0.0) as i32,
+                    (rect.width()*scale).round().max(1.0) as u32,
+                    (rect.height()*scale).round().max(1.0) as u32);
+                let native_bounds=wry::Rect{
+                    position:wry::dpi::PhysicalPosition::new(physical.0,physical.1).into(),
+                    size:wry::dpi::PhysicalSize::new(physical.2,physical.3).into(),
+                };
+                if surface.host.is_none() {
+                    if let Some(url)=surface.pending_url.take() {
+                        match EmbeddedCall::new(frame,&url,self.profile_dir.join("MediaWebView2"),native_bounds,surface.owner.alive.clone()) {
+                            Ok(host)=>surface.host=Some(host),
+                            Err(cause)=>{
+                                // Host errors at this boundary expose only a safe top-level reason.
+                                // Never format the source chain: it may contain a private local URL.
+                                let reason:String=cause.to_string().chars().filter(|ch|!ch.is_control()).take(512).collect();
+                                error=Some(format!("Не удалось открыть встроенную комнату: {reason}. Устройства не включены."));
+                            }
+                        }
+                    }
+                }
+                if error.is_none() && (!surface.visible||surface.last_bounds!=Some(physical)) {
+                    if let Some(host)=surface.host.as_ref() {
+                        match host.show_bounds(native_bounds) {
+                            Ok(())=>{surface.visible=true;surface.last_bounds=Some(physical);}
+                            Err(_)=>error=Some("Встроенная комната недоступна. Закройте её и попробуйте снова.".to_owned()),
+                        }
+                    }
+                }
+            } else if surface.visible {
+                if let Some(host)=surface.host.as_ref() {
+                    if host.hide().is_err() {error=Some("Не удалось скрыть встроенную комнату. Звонок остановлен.".to_owned());}
+                }
+                surface.visible=false;
+            }
+            if let Some(error)=error {
+                self.native_call=None;self.call_error=Some(error);
+                if self.pending_call.is_none() {self.send(Command::LeaveVoice);}
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _=(ctx,frame,bounds);
+            if self.native_call.take().is_some() {
+                self.call_error=Some("Встроенные звонки в этой сборке доступны только в Windows.".into());
+                self.send(Command::LeaveVoice);
+            }
+        }
+    }
+
+    fn hide_native_before_popup(&mut self) {
+        #[cfg(windows)]
+        {
+            let mut failed=false;
+            if let Some(surface)=self.native_call.as_mut() {
+                if surface.visible {
+                    if let Some(host)=surface.host.as_ref(){failed=host.hide().is_err();}
+                    surface.visible=false;
+                }
+            }
+            if failed {
+                self.native_call=None;
+                self.call_error=Some("Не удалось скрыть комнату. Звонок остановлен.".into());
+                if self.pending_call.is_none(){self.send(Command::LeaveVoice);}
+            }
         }
     }
 
@@ -380,6 +557,7 @@ impl VolnaApp {
 
 
     fn open_settings(&mut self) {
+        self.hide_native_before_popup();
         self.nickname_input = self.state.nickname.clone();
         if self.pending_network_import.is_none() {
             self.relay_input = self.state.network.relays.join("\n");
@@ -439,13 +617,22 @@ impl VolnaApp {
         let p=Palette::of(ctx);
         egui::SidePanel::left("channels").exact_width(232.0).resizable(false).show_separator_line(false).frame(Frame::new().fill(p.sidebar).inner_margin(0)).show(ctx,|ui|{
             egui::TopBottomPanel::bottom("profile_strip").frame(Frame::new().fill(p.rail).inner_margin(12)).show_inside(ui,|ui|{
-                if let Some((room_id,channel_id))=self.state.voice.clone(){
+                let current=self.native_call.as_ref().map(|s|(s.room.clone(),s.channel.clone())).or_else(||self.state.voice.clone());
+                if let Some((room_id,channel_id))=current {
+                    let joined=self.state.voice.as_ref().is_some_and(|(r,c)|r==&room_id&&c==&channel_id);
                     let label=self.state.rooms.iter().find(|r|r.id==room_id).and_then(|r|r.channels.iter().find(|c|c.id==channel_id)).map(|c|c.name.clone()).unwrap_or_else(||"Голосовая комната".into());
-                    ui.horizontal(|ui|{draw_small_icon(ui,Icon::Voice,p.accent);ui.label(RichText::new(compact(&label,16)).size(12.0).color(p.accent));if ui.small_button("Окно").clicked(){self.send(Command::OpenCall{room_id:room_id.clone(),channel_id:channel_id.clone()});}});
                     ui.horizontal(|ui|{
-                        if icon_button(ui,if self.state.muted{Icon::MicOff}else{Icon::Mic},if self.state.muted{"Микрофон выключен · включить"}else{"Микрофон включён · выключить"},!self.state.muted).clicked(){self.send(Command::SetMute(!self.state.muted));}
-                        if icon_button(ui,if self.state.deafened{Icon::SoundOff}else{Icon::Sound},if self.state.deafened{"Звук выключен · включить"}else{"Звук включён · выключить"},!self.state.deafened).clicked(){self.send(Command::SetDeafen(!self.state.deafened));}
-                        if icon_button(ui,Icon::Hangup,"Выйти из звонка",false).clicked(){self.send(Command::LeaveVoice);}
+                        draw_small_icon(ui,Icon::Voice,if joined{p.accent}else{p.muted});
+                        ui.label(RichText::new(compact(&label,12)).size(12.0));
+                        if ui.small_button("Вернуться").clicked(){self.navigate(room_id.clone(),channel_id.clone());}
+                    });
+                    ui.small(if joined{"Вы в звонке"}else{"Комната открыта · вход по кнопке"});
+                    ui.horizontal(|ui|{
+                        if joined {
+                            if icon_button(ui,if self.state.muted{Icon::MicOff}else{Icon::Mic},if self.state.muted{"Микрофон выключен · включить"}else{"Микрофон включён · выключить"},!self.state.muted).clicked(){self.send(Command::SetMute(!self.state.muted));}
+                            if icon_button(ui,if self.state.deafened{Icon::SoundOff}else{Icon::Sound},if self.state.deafened{"Звук выключен · включить"}else{"Звук включён · выключить"},!self.state.deafened).clicked(){self.send(Command::SetDeafen(!self.state.deafened));}
+                        }
+                        if icon_button(ui,Icon::Hangup,"Закрыть комнату и выйти",false).clicked(){self.leave_native_call();}
                     });ui.add_space(6.0);ui.separator();ui.add_space(7.0);
                 }
                 ui.horizontal(|ui|{
@@ -614,6 +801,7 @@ impl VolnaApp {
                     let can_send=!draft.trim().is_empty()&&!pending&&!self.ime.blocks_submit();
                     ui.horizontal(|ui|{
                         if icon_button(ui,Icon::Attachment,"Прикрепить файл · до 256 КиБ",false).clicked(){
+                            self.hide_native_before_popup();
                             if let Some(path)=rfd::FileDialog::new().pick_file(){self.send(Command::SendFile{room_id:room.id.clone(),channel_id:channel.id.clone(),path});}
                         }
                         if !pending&&ui.available_width()>420.0{ui.small(RichText::new("Enter — отправить · Shift+Enter — строка").color(p.muted));}
@@ -703,6 +891,7 @@ impl VolnaApp {
                         ui.horizontal_wrapped(|ui|{
                             draw_small_icon(ui,Icon::File,p.muted);ui.label(RichText::new(&file.name).strong());ui.small(format_size(file.size));
                             if ui.add_enabled(file.available,egui::Button::new("Сохранить…").small()).on_hover_text(if file.available{"Выбрать место сохранения"}else{"Файл ещё не получен на этом устройстве"}).clicked(){
+                                self.hide_native_before_popup();
                                 if let Some(path)=rfd::FileDialog::new().set_file_name(safe_file_hint(&file.name)).save_file(){
                                     self.send(Command::SaveFile{room_id:room.id.clone(),message_id:message.id.clone(),path});
                                 }
@@ -729,52 +918,50 @@ impl VolnaApp {
         });
     }
 
-    fn voice_channel(&mut self,ui:&mut egui::Ui,room:&RoomView,channel:&ChannelView){
+    fn voice_channel(&mut self,ui:&mut egui::Ui,room:&RoomView,channel:&ChannelView)->Option<egui::Rect>{
         let p=Palette::of(ui.ctx());
-        let joined=self.state.voice.as_ref().is_some_and(|(r,c)|r==&room.id&&c==&channel.id);
+        let target=(room.id.clone(),channel.id.clone());
+        let own_surface=self.native_call.as_ref().is_some_and(|s|s.room==room.id&&s.channel==channel.id&&s.owner.alive.load(Ordering::Acquire));
+        let own_pending=self.pending_call.as_ref().is_some_and(|s|s.room==room.id&&s.channel==channel.id);
+        let another_call=self.native_call.is_some()||self.state.voice.is_some();
+        let overlay=self.dialog!=Dialog::None||self.palette_open||self.edit.is_some()||self.notice.is_some()||self.members_popup||egui::Popup::is_any_open(ui.ctx());
+        if !own_surface && !own_pending && !another_call && self.pending_call.is_none() &&
+            !self.preload_attempted.contains(&target) && room.connection.can_call && !self.disconnected && !overlay {
+            self.request_call(target.0.clone(),target.1.clone());
+        }
+        if own_surface {
+            let rect=ui.available_rect_before_wrap();
+            ui.allocate_rect(rect,egui::Sense::hover());
+            ui.painter().rect_filled(rect,12,p.background);
+            ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,"Открываем комнату…",FontId::proportional(15.0),p.muted);
+            return Some(rect);
+        }
         egui::ScrollArea::vertical().id_salt(("call_description",&room.id,&channel.id)).show(ui,|ui|{
             ui.add_space(28.0);
             let(rect,_)=ui.allocate_exact_size(Vec2::splat(62.0),egui::Sense::hover());
             ui.painter().rect_filled(rect,18,p.selected);draw_icon(ui.painter(),rect.shrink(14.0),Icon::Voice,p.accent);
-            ui.add_space(18.0);ui.heading(&channel.name);
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(RichText::new("Голоса, камера и показ экрана — в отдельном окне. Можно прийти первым и ждать друзей.").color(p.muted)).wrap());
-            ui.add_space(22.0);
-            if ui.add_enabled_ui(room.connection.can_call||joined,|ui|
-                action_button(ui,Icon::Call,if joined{"Открыть окно звонка"}else{"Войти в голосовую комнату"},true)).inner
-                .on_hover_text(if room.connection.can_call{"Открывает отдельное окно звонка. Захват устройств здесь не запускается."}else{&room.connection.detail}).clicked(){
-                self.send(Command::OpenCall{room_id:room.id.clone(),channel_id:channel.id.clone()});
+            ui.add_space(18.0);ui.heading(&channel.name);ui.add_space(8.0);
+            ui.add(egui::Label::new(RichText::new("Голос, камера и экран — прямо здесь, в Volna. Можно прийти первым и ждать друзей.").color(p.muted)).wrap());
+            ui.add_space(18.0);
+            if let Some(error)=self.call_error.as_ref(){ui.add(egui::Label::new(RichText::new(error).color(p.warning)).wrap());ui.add_space(12.0);}
+            if self.pending_call.is_some() {
+                ui.spinner();ui.weak("Открываем встроенную комнату…");
+            } else {
+                if another_call {ui.weak("Открыта другая голосовая комната. Переход завершит текущий звонок.");}
+                if ui.add_enabled_ui(room.connection.can_call&&!self.disconnected,|ui|
+                    action_button(ui,Icon::Call,if another_call{"Перейти в эту комнату"}else{"Открыть комнату"},true)).inner
+                    .on_hover_text("Комната откроется без включения устройств. Для входа нажмите кнопку внутри неё.").clicked(){
+                    self.request_call(room.id.clone(),channel.id.clone());
+                }
             }
             ui.add_space(12.0);
-            ui.add(egui::Label::new(RichText::new("В окне вы сами подключаетесь к звонку. Оно может запросить микрофон. Камера и экран включаются только отдельным действием.").size(12.0).color(p.muted)).wrap());
-            if joined{
-                ui.add_space(24.0);
-                Frame::new().fill(p.sidebar).stroke(Stroke::new(1.0,p.line)).corner_radius(14).inner_margin(18).show(ui,|ui|{
-                    ui.label(RichText::new("Управление вашим звонком").strong());
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui|{
-                        if action_button(ui,if self.state.muted{Icon::MicOff}else{Icon::Mic},if self.state.muted{"Микрофон выключен"}else{"Микрофон включён"},false).clicked(){self.send(Command::SetMute(!self.state.muted));}
-                        if action_button(ui,if self.state.deafened{Icon::SoundOff}else{Icon::Sound},if self.state.deafened{"Звук выключен"}else{"Звук включён"},false).clicked(){self.send(Command::SetDeafen(!self.state.deafened));}
-                        if action_button(ui,Icon::Hangup,"Выйти",false).clicked(){self.send(Command::LeaveVoice);}
-                    });
-                    ui.add_space(14.0);
-                    ui.label(RichText::new(format!("Участники звонка · {}",self.state.call_participants.len())).size(12.0).color(p.muted));
-                    if self.state.call_participants.is_empty(){ui.weak("Другие участники пока не появились. Окно звонка покажет состояние подключения.");}
-                    for participant in &self.state.call_participants{
-                        let name=participant.get("name").and_then(|v|v.as_str()).unwrap_or("Участник");
-                        let camera=participant.get("camera").and_then(|v|v.as_bool()).unwrap_or(false);
-                        let screen=participant.get("screen").and_then(|v|v.as_bool()).unwrap_or(false);
-                        ui.horizontal_wrapped(|ui|{
-                            avatar(ui,name,p.accent,30.0);ui.label(name);
-                            if camera{ui.small("Камера");}if screen{ui.small("Экран");}
-                        });
-                    }
-                });
-            }else if !room.connection.can_call{
+            ui.add(egui::Label::new(RichText::new("Микрофон запрашивается только после нажатия «Войти». Камера и показ экрана включаются отдельно. Настройки → Голос: локальная проверка устройств.").size(12.0).color(p.muted)).wrap());
+            if !room.connection.can_call {
                 ui.add_space(18.0);ui.add(egui::Label::new(&room.connection.detail).wrap());
                 if room.connection.can_retry&&action_button(ui,Icon::Retry,"Повторить подключение",false).clicked(){self.send(Command::RetryConnection{room_id:room.id.clone()});}
             }
         });
+        None
     }
 
     fn welcome(&mut self,ui:&mut egui::Ui){
@@ -933,6 +1120,7 @@ impl VolnaApp {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.settings_tab, 0, "Профиль");
                     ui.selectable_value(&mut self.settings_tab, 1, "Автоматическое подключение");
+                    ui.selectable_value(&mut self.settings_tab, 3, "Голос");
                     ui.selectable_value(&mut self.settings_tab, 2, "Дополнительно");
                 });
                 ui.separator();
@@ -1052,10 +1240,12 @@ impl VolnaApp {
                         ui.add(egui::Label::new(&self.state.network.status).wrap());
                         ui.add_space(17.0);
                         ui.label(RichText::new("Голос, камера и экран через Volna").size(17.0).strong());
-                        ui.small("Откройте окно звонка и выберите маршрут «Через сеть Volna». Зашифрованные WebRTC пакеты пройдут через P2P связи участников. Оставьте «Напрямую», если прямая связь уже работает.");
+                        ui.small("Откройте голосовую комнату и выберите маршрут «Через сеть Volna». Зашифрованные WebRTC пакеты пройдут через P2P связи участников. Оставьте «Напрямую», если прямая связь уже работает.");
                         ui.add_space(9.0);
                         ui.small("Для сложного NAT нужен хотя бы один доступный узел. Сетевые параметры относятся только к этому профилю. Пароли, приглашения и историю сюда не публикуют.");
                         });
+                    } else if self.settings_tab == 3 {
+                        self.voice_settings(ui);
                     } else {
                     ui.add_space(12.0);
                     ui.heading("Что происходит с соединением");
@@ -1084,11 +1274,54 @@ impl VolnaApp {
                     }
                     if self.state.connected_peers.is_empty() { ui.weak("Активных P2P соединений пока нет."); }
                     ui.separator();
-                    ui.small("Голос, камера и экран работают в отдельной медиапанели. Отзыв приглашений и ротация групповых ключей ещё не реализованы.");
+                    ui.small("Голос, камера и экран работают во встроенной комнате. Отзыв приглашений и ротация групповых ключей ещё не реализованы.");
                     }
                 });
             });
         if !open { self.dialog = Dialog::None; }
+    }
+
+    fn voice_settings(&mut self,ui:&mut egui::Ui) {
+        let p=Palette::of(ui.ctx());
+        ui.add_space(12.0);ui.heading("Проверьте звук до звонка");
+        ui.add(egui::Label::new("Проверка локальная. Запись не сохраняется и не отправляется. Устройства включаются только кнопками ниже.").wrap());
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(!self.audio_view.mic_running,egui::Button::new("Микрофон · 10 секунд")).clicked(){
+                if let Err(error)=self.audio_check.start_microphone(){self.local_test_status=Some(format!("Микрофон: {error}"));}
+            }
+            if ui.add_enabled(!self.audio_view.tone_running,egui::Button::new("Тестовый звук · 2 секунды")).clicked(){
+                if let Err(error)=self.audio_check.start_tone(){self.local_test_status=Some(format!("Звук: {error}"));}
+            }
+            if ui.add_enabled(self.audio_view.mic_running||self.audio_view.tone_running,egui::Button::new("Остановить")).clicked(){self.audio_check.stop();}
+        });
+        self.audio_view=self.audio_check.poll();
+        ui.add_space(12.0);
+        ui.add(egui::Label::new(&self.audio_view.status).wrap());
+        if let Some(name)=&self.audio_view.input_name{ui.small(format!("Вход: {name}"));}
+        if let Some(name)=&self.audio_view.output_name{ui.small(format!("Выход: {name}"));}
+        ui.add_space(8.0);
+        let level=(self.audio_view.rms*6.0).clamp(0.0,1.0);
+        ui.add(egui::ProgressBar::new(level).fill(p.accent).text(format!("Уровень микрофона · {:.0}%",self.audio_view.rms*100.0)));
+        ui.small(format!("Пик {:.0}% · максимальный {:.0}%",self.audio_view.peak*100.0,self.audio_view.maximum_peak*100.0));
+        if self.audio_view.mic_running{ui.small(format!("До остановки микрофона: {:.1} с",self.audio_view.mic_remaining_ms as f32/1000.0));}
+        if self.audio_view.tone_running{ui.small(format!("До остановки звука: {:.1} с",self.audio_view.tone_remaining_ms as f32/1000.0));}
+        if let Some(error)=&self.audio_view.mic_error{ui.add(egui::Label::new(RichText::new(error).color(p.warning)).wrap());}
+        if let Some(error)=&self.audio_view.tone_error{ui.add(egui::Label::new(RichText::new(error).color(p.warning)).wrap());}
+        ui.small("Тест использует устройства Windows по умолчанию. Слышен ли звук, определяете вы. В комнате можно выбрать конкретный микрофон.");
+        ui.add_space(22.0);ui.separator();ui.add_space(10.0);
+        ui.heading("Проверить разговор локально");
+        ui.add(egui::Label::new("Откроются два новых окна с отдельными тестовыми профилями и общим голосовым каналом. Интернет и захват устройств автоматически не включаются. В каждом окне нажмите «Войти» самостоятельно.").wrap());
+        if ui.add_enabled(!self.local_test.is_running(),egui::Button::new("Два тестовых окна")).clicked(){
+            self.audio_check.stop();
+            match self.local_test.start(){
+                Ok(())=>self.local_test_status=Some("Подготавливаем два изолированных профиля…".into()),
+                Err(error)=>self.local_test_status=Some(format!("Не удалось открыть тестовые окна: {error}")),
+            }
+        }
+        if self.local_test.is_running(){ui.spinner();}
+        if let Some(status)=&self.local_test_status{ui.add(egui::Label::new(status).wrap());}
+        ui.small("Тестовые окна самостоятельные: закройте их после проверки. Основной профиль и его сообщества не меняются.");
     }
 
     fn edit_dialog(&mut self,ctx:&egui::Context){
@@ -1171,8 +1404,11 @@ impl VolnaApp {
 }
 
 impl eframe::App for VolnaApp {
-    fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
+    fn update(&mut self,ctx:&egui::Context,frame:&mut eframe::Frame){
         self.receive();
+        self.poll_native_call();
+        self.audio_view=self.audio_check.poll();
+        if let Some(result)=self.local_test.poll(){self.local_test_status=Some(match result{Ok(message)=>message,Err(message)=>format!("Тестовые окна: {message}")});}
         ctx.input(|i|self.ime.observe(&i.events));
         if self.applied_theme!=Some(self.state.theme){configure_theme(ctx,self.state.theme);self.applied_theme=Some(self.state.theme);}
         self.shortcuts(ctx);
@@ -1204,9 +1440,10 @@ impl eframe::App for VolnaApp {
         self.channel_header(ctx,room.as_ref(),channel.as_ref());
         if let Some(room)=room.as_ref(){self.connection_strip(ctx,room);}
         if let(Some(room),Some(channel))=(room.as_ref(),channel.as_ref()){self.composer(ctx,room,channel);}
+        let mut call_bounds=None;
         egui::CentralPanel::default().frame(Frame::new().fill(p.background).inner_margin(egui::Margin::symmetric(22,8))).show(ctx,|ui|{
             match(room.as_ref(),channel.as_ref()){
-                (Some(room),Some(channel))if channel.kind==ChannelKind::Voice=>self.voice_channel(ui,room,channel),
+                (Some(room),Some(channel))if channel.kind==ChannelKind::Voice=>{call_bounds=self.voice_channel(ui,room,channel);},
                 (Some(room),Some(channel))=>self.messages(ui,room,channel),
                 (Some(room),None)=>{
                     ui.add_space(40.0);ui.heading("Пока нет каналов");
@@ -1219,12 +1456,17 @@ impl eframe::App for VolnaApp {
             }
         });
         self.dialog(ctx,room.as_ref());self.edit_dialog(ctx);self.command_palette(ctx);self.notice(ctx);
+        if self.dialog!=Dialog::Settings||self.settings_tab!=3 {
+            if self.audio_view.mic_running||self.audio_view.tone_running{self.audio_check.stop();self.audio_view=self.audio_check.poll();}
+        }
+        let overlay=self.dialog!=Dialog::None||self.edit.is_some()||self.palette_open||self.notice.is_some()||self.members_popup||egui::Popup::is_any_open(ctx);
+        self.sync_native_call(ctx,frame,if overlay{None}else{call_bounds});
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
 
 impl Drop for VolnaApp {
-    fn drop(&mut self) { self.handle.shutdown(); }
+    fn drop(&mut self) { self.audio_check.stop();self.pending_call=None;self.native_call=None;self.handle.shutdown(); }
 }
 
 fn initials(text: &str) -> String {
@@ -1447,7 +1689,7 @@ mod tests {
     fn app()->(VolnaApp,SyncSender<UiEvent>,tokio::sync::mpsc::Receiver<Command>) {
         let(command_tx,command_rx)=tokio::sync::mpsc::channel(8);
         let(event_tx,event_rx)=sync_channel(8);
-        let mut app=VolnaApp::new(EngineHandle{commands:command_tx,events:event_rx,worker:None});
+        let mut app=VolnaApp::new(EngineHandle{commands:command_tx,events:event_rx,worker:None},std::env::temp_dir(),false);
         event_tx.send(UiEvent::Snapshot(snapshot())).unwrap();app.receive();
         (app,event_tx,command_rx)
     }
@@ -1458,6 +1700,86 @@ mod tests {
         app.pending_room=Some(PendingRoom{
             request_id:request_id.into(),submitted:invite.into(),action:RoomAction::Join,started:std::time::Instant::now(),
         });
+    }
+
+
+    fn native_owner()->NativeHostLease {
+        NativeHostLease{client_id:uuid::Uuid::new_v4(),alive:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))}
+    }
+
+    fn call_event(request_id:uuid::Uuid,owner:NativeHostLease)->UiEvent {
+        UiEvent::OpenCall{request_id,room_id:"current".into(),channel_id:"voice".into(),url:"http://127.0.0.1:1/#token=fixture".into(),owner}
+    }
+
+    #[test]
+    fn revoked_open_event_cannot_replace_current_surface_or_leave_it() {
+        let(mut app,events,mut commands)=app();
+        while commands.try_recv().is_ok(){}
+        let request_id=uuid::Uuid::new_v4();
+        app.pending_call=Some(PendingCall{request_id,room:"current".into(),channel:"voice".into(),started:std::time::Instant::now()});
+        let current=native_owner();let current_id=current.client_id;
+        events.send(call_event(request_id,current)).unwrap();app.receive();
+        let stale=native_owner();stale.revoke();
+        events.send(call_event(request_id,stale)).unwrap();app.receive();
+        assert_eq!(app.native_call.as_ref().map(|s|s.owner.client_id),Some(current_id));
+        assert!(commands.try_recv().is_err(),"A stale owner must not send Leave for its successor");
+    }
+
+    #[test]
+    fn native_leave_revokes_queued_owner_and_cannot_resurrect() {
+        let(mut app,events,mut commands)=app();
+        while commands.try_recv().is_ok(){}
+        let request_id=uuid::Uuid::new_v4();
+        app.pending_call=Some(PendingCall{request_id,room:"current".into(),channel:"voice".into(),started:std::time::Instant::now()});
+        let owner=native_owner();let queued=owner.clone();
+        events.send(call_event(request_id,owner)).unwrap();app.receive();
+        app.leave_native_call();
+        assert!(!queued.alive.load(Ordering::Acquire));
+        assert!(matches!(commands.try_recv(),Ok(Command::LeaveVoice)));
+        events.send(call_event(request_id,queued)).unwrap();app.receive();
+        assert!(app.native_call.is_none());
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn return_to_existing_room_preserves_lease_and_does_not_open_again() {
+        let(mut app,events,mut commands)=app();
+        while commands.try_recv().is_ok(){}
+        let request_id=uuid::Uuid::new_v4();
+        app.pending_call=Some(PendingCall{request_id,room:"current".into(),channel:"voice".into(),started:std::time::Instant::now()});
+        let owner=native_owner();let alive=owner.alive.clone();
+        events.send(call_event(request_id,owner)).unwrap();app.receive();
+        app.navigate("known".into(),"known-chat".into());
+        app.request_call("current".into(),"voice".into());
+        assert_eq!(app.selected_channel.as_deref(),Some("voice"));
+        assert!(alive.load(Ordering::Acquire));
+        assert!(commands.try_recv().is_err(),"Returning must not reset an existing room");
+    }
+
+    #[test]
+    fn late_open_for_timed_out_same_channel_cannot_consume_retry() {
+        let(mut app,events,mut commands)=app();
+        while commands.try_recv().is_ok(){}
+        app.request_call("current".into(),"voice".into());
+        let first=match commands.try_recv().unwrap(){Command::OpenCall{request_id,..}=>request_id,_=>panic!("expected first OpenCall")};
+        app.pending_call.as_mut().unwrap().started=std::time::Instant::now()-Duration::from_secs(16);
+        app.receive();
+        assert!(app.pending_call.is_none(),"first request timed out without cancelling core work");
+        app.request_call("current".into(),"voice".into());
+        let second=match commands.try_recv().unwrap(){Command::OpenCall{request_id,..}=>request_id,_=>panic!("expected retry OpenCall")};
+        assert_ne!(first,second);
+        let old_owner=native_owner();let old_alive=old_owner.alive.clone();
+        events.send(call_event(first,old_owner)).unwrap();app.receive();
+        assert!(!old_alive.load(Ordering::Acquire),"late first owner must be revoked");
+        assert_eq!(app.pending_call.as_ref().map(|p|p.request_id),Some(second));
+        assert!(app.native_call.is_none(),"late first response must not install a surface");
+        assert!(commands.try_recv().is_err(),"rejecting old event must not leave the retry");
+        let new_owner=native_owner();let new_id=new_owner.client_id;let new_alive=new_owner.alive.clone();
+        events.send(call_event(second,new_owner)).unwrap();app.receive();
+        assert!(app.pending_call.is_none());
+        assert_eq!(app.native_call.as_ref().map(|s|s.owner.client_id),Some(new_id));
+        assert!(new_alive.load(Ordering::Acquire));
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]

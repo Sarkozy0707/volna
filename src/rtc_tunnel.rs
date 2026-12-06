@@ -1,7 +1,8 @@
 //! Browser UDP <-> authenticated native P2P transport adapter.
 //!
-//! This module never dials an address received from a remote peer. It binds one
-//! nonblocking 127.0.0.1 socket per peer/session. A browser destination is learned
+//! This module never dials an address received from a remote peer. Each peer/session
+//! owns up to eight nonblocking sockets, explicitly bound to trusted own IPv4
+//! interfaces (mandatory 127.0.0.1; never wildcard). A browser destination is learned
 //! only from an actual local datagram, a previously authenticated browser ICE
 //! candidate's port, and the engine's local-interface whitelist.
 //!
@@ -28,6 +29,8 @@ const MAX_QUEUE_BYTES: usize = 256 * 1024;
 const MAX_QUEUE_DATAGRAMS: usize = 256;
 const MAX_PACKET_AGE: Duration = Duration::from_millis(250);
 const MAX_LOCAL_IPS: usize = 64;
+pub const MAX_PROXY_INTERFACES: usize = 8;
+const BIND_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_CANDIDATE_PORTS: usize = 64;
 const MAX_OBSERVED_ENDPOINTS: usize = 8;
 // ICE consent/RTCP refresh active sockets. Remote traffic alone must never keep
@@ -56,7 +59,7 @@ impl fmt::Debug for OutboundDatagram {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct TunnelStats {
     pub captured: u64,
     pub forwarded: u64,
@@ -96,21 +99,72 @@ struct QueuedDatagram {
 
 struct Proxy {
     route: Route,
-    socket: UdpSocket,
-    address: SocketAddr,
+    sockets: BTreeMap<Ipv4Addr, UdpSocket>,
     candidate_ports: BTreeSet<u16>,
-    observed: BTreeMap<SocketAddr, Instant>,
+    // The local carrier must match on the reply: Windows may reject a LAN-bound
+    // WebRTC socket sending to loopback, and ICE checks the reply source tuple.
+    observed: BTreeMap<(SocketAddr, Ipv4Addr), Instant>,
     outgoing: VecDeque<QueuedDatagram>,
     queued_bytes: usize,
+    capture_round: usize,
+    retry_bind_after: Option<Instant>,
+}
+
+fn bind_own_socket(ip: Ipv4Addr) -> Result<UdpSocket> {
+    ensure!(!ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(), "Неверный локальный IPv4 UDP прокси");
+    let socket = UdpSocket::bind((ip, 0)).context("Не удалось открыть UDP прокси на собственном интерфейсе")?;
+    socket.set_nonblocking(true).context("Не удалось включить неблокирующий UDP")?;
+    ensure!(socket.local_addr()?.ip() == IpAddr::V4(ip), "UDP прокси привязан к другому интерфейсу");
+    Ok(socket)
 }
 
 impl Proxy {
-    fn new(route: Route) -> Result<Self> {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).context("Не удалось открыть локальный UDP прокси")?;
-        socket.set_nonblocking(true)?;
-        let address = socket.local_addr()?;
-        ensure!(address.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST), "UDP прокси должен быть loopback");
-        Ok(Self { route, socket, address, candidate_ports: BTreeSet::new(), observed: BTreeMap::new(), outgoing: VecDeque::new(), queued_bytes: 0 })
+    fn new(route: Route, whitelist: &BTreeSet<IpAddr>) -> Result<Self> {
+        let mut proxy = Self { route, sockets: BTreeMap::new(), candidate_ports: BTreeSet::new(),
+            observed: BTreeMap::new(), outgoing: VecDeque::new(), queued_bytes: 0,
+            capture_round: 0, retry_bind_after: None };
+        proxy.sync_sockets(whitelist, true)?;
+        Ok(proxy)
+    }
+
+    fn loopback_address(&self) -> Result<SocketAddr> {
+        self.sockets.get(&Ipv4Addr::LOCALHOST).context("Нет обязательного loopback UDP прокси")?.local_addr()
+            .context("Не удалось прочитать локальный порт UDP")
+    }
+
+    fn endpoints(&self) -> Result<Vec<(Ipv4Addr, SocketAddr)>> {
+        // Compatibility wrapper always returns loopback first, even if a LAN IP
+        // sorts before 127.0.0.1. No candidate can carry a remote/wildcard target.
+        let mut endpoints = vec![(Ipv4Addr::LOCALHOST, self.loopback_address()?)];
+        for (ip, socket) in &self.sockets {
+            if *ip != Ipv4Addr::LOCALHOST { endpoints.push((*ip, socket.local_addr()?)); }
+        }
+        Ok(endpoints)
+    }
+
+    fn sync_sockets(&mut self, whitelist: &BTreeSet<IpAddr>, force_retry: bool) -> Result<()> {
+        self.sockets.retain(|ip, _| *ip == Ipv4Addr::LOCALHOST || whitelist.contains(&IpAddr::V4(*ip)));
+        self.observed.retain(|(source, receiving_ip), _|
+            whitelist.contains(&source.ip()) && self.sockets.contains_key(receiving_ip));
+        if !self.sockets.contains_key(&Ipv4Addr::LOCALHOST) {
+            self.sockets.insert(Ipv4Addr::LOCALHOST, bind_own_socket(Ipv4Addr::LOCALHOST)?);
+        }
+        let now = Instant::now();
+        if !force_retry && self.retry_bind_after.is_some_and(|until| now < until) { return Ok(()); }
+        let mut failed = false;
+        for ip in whitelist {
+            let IpAddr::V4(ip) = *ip else { continue };
+            if self.sockets.len() >= MAX_PROXY_INTERFACES { break; }
+            if self.sockets.contains_key(&ip) { continue; }
+            // Trusted listener state can race with interface removal. An absent
+            // optional interface is not exported and never replaced by wildcard.
+            match bind_own_socket(ip) {
+                Ok(socket) => { self.sockets.insert(ip, socket); }
+                Err(_) => failed = true,
+            }
+        }
+        self.retry_bind_after = failed.then_some(now + BIND_RETRY_DELAY);
+        Ok(())
     }
 
     fn expire(&mut self, now: Instant, stats: &mut TunnelStats) {
@@ -125,13 +179,27 @@ impl Proxy {
 
     fn capture(&mut self, whitelist: &BTreeSet<IpAddr>, now: Instant, stats: &mut TunnelStats) {
         self.expire(now, stats);
+        let local_ips: Vec<_> = self.sockets.keys().copied().collect();
+        if local_ips.is_empty() { return; }
         let mut bytes = [0_u8; MAX_DATAGRAM_BYTES + 1];
+        let mut unavailable = [false; MAX_PROXY_INTERFACES];
+        let mut empty = 0;
+        // At most32 recv_from attempts per peer/tick across ALL interfaces.
+        // Rotate fairly; skip a socket after WouldBlock until the next tick,
+        // so an idle interface cannot consume the busy interface's whole budget.
         for _ in 0..MAX_RECEIVES_PER_PEER {
-            let (length, source) = match self.socket.recv_from(&mut bytes) {
+            let mut index = self.capture_round % local_ips.len();
+            for _ in 0..local_ips.len() {
+                index = self.capture_round % local_ips.len();
+                self.capture_round = self.capture_round.wrapping_add(1);
+                if !unavailable[index] { break; }
+            }
+            let receiving_ip = local_ips[index];
+            let Some(socket) = self.sockets.get(&receiving_ip) else { continue };
+            let (length, source) = match socket.recv_from(&mut bytes) {
                 Ok(value) => value,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => { unavailable[index] = true; empty += 1; if empty >= local_ips.len() { break; } continue; },
             };
             if !whitelist.contains(&source.ip()) || !self.candidate_ports.contains(&source.port()) {
                 stats.invalid_source_drops = stats.invalid_source_drops.saturating_add(1);
@@ -139,17 +207,16 @@ impl Proxy {
             }
             if length == 0 { continue; }
             if length > MAX_DATAGRAM_BYTES || length > MAX_BATCH_BYTES {
-                // Native wire batches are limited to 48 KiB. No implicit UDP
-                // fragmentation/reassembly is claimed by this adapter.
                 stats.oversized_drops = stats.oversized_drops.saturating_add(1);
                 continue;
             }
-            if !self.observed.contains_key(&source) && self.observed.len() >= MAX_OBSERVED_ENDPOINTS {
+            let endpoint = (source, receiving_ip);
+            if !self.observed.contains_key(&endpoint) && self.observed.len() >= MAX_OBSERVED_ENDPOINTS {
                 if let Some(oldest) = self.observed.iter().min_by_key(|(_, seen)| **seen).map(|(address, _)| *address) {
                     self.observed.remove(&oldest);
                 }
             }
-            self.observed.insert(source, now);
+            self.observed.insert(endpoint, now);
             while self.queued_bytes + length > MAX_QUEUE_BYTES || self.outgoing.len() >= MAX_QUEUE_DATAGRAMS {
                 let Some(old) = self.outgoing.pop_front() else { break };
                 self.queued_bytes = self.queued_bytes.saturating_sub(old.bytes.len());
@@ -184,17 +251,24 @@ impl RtcTunnel {
             ensure!(whitelist.contains(&ip) || whitelist.len() < MAX_LOCAL_IPS, "Слишком много локальных IP");
             whitelist.insert(ip);
         }
-        for proxy in self.peers.values_mut() { proxy.observed.retain(|address, _| whitelist.contains(&address.ip())); }
+        let changed = self.whitelist != whitelist;
         self.whitelist = whitelist;
+        for proxy in self.peers.values_mut() { proxy.sync_sockets(&self.whitelist, changed)?; }
         Ok(())
     }
 
     pub fn configure(&mut self, peer: PeerId, room: &str, local_session: &str, remote_session: &str) -> Result<SocketAddr> {
         let route = Route::new(room, local_session, remote_session)?;
-        if let Some(proxy) = self.peers.get(&peer).filter(|p| p.route == route) { return Ok(proxy.address); }
+        if let Some(proxy) = self.peers.get_mut(&peer).filter(|p| p.route == route) {
+            proxy.sync_sockets(&self.whitelist, false)?;
+            return proxy.loopback_address();
+        }
         ensure!(self.peers.contains_key(&peer) || self.peers.len() < MAX_PEERS, "Лимит UDP медиапиров");
-        let proxy = Proxy::new(route)?;
-        let address = proxy.address;
+        // The previous context is no longer authorized. Close it before binding
+        // the replacement, preserving the eight-socket bound even during restart.
+        self.peers.remove(&peer);
+        let proxy = Proxy::new(route, &self.whitelist)?;
+        let address = proxy.loopback_address()?;
         // Replacing a route drops its socket, learned endpoints and queued bytes.
         self.peers.insert(peer, proxy);
         Ok(address)
@@ -237,35 +311,49 @@ impl RtcTunnel {
         Ok(count)
     }
 
-    pub fn rewrite_remote_candidate(&self, peer: &PeerId, room: &str, local_session: &str, remote_session: &str, candidate: &str) -> Result<Option<String>> {
+    /// Rewrites only into this peer/session's explicitly bound own endpoints.
+    /// Call on authenticated remote signal; output goes ONLY to local browser.
+    pub fn rewrite_remote_candidates(&self, peer: &PeerId, room: &str, local_session: &str, remote_session: &str, candidate: &str) -> Result<Vec<String>> {
         let proxy = self.proxy(peer, room, local_session, remote_session)?;
-        Ok(Candidate::parse(candidate)?.map(|c| c.rewrite(proxy.address.port())))
+        let Some(candidate) = Candidate::parse(candidate)? else { return Ok(Vec::new()); };
+        Ok(proxy.endpoints()?.into_iter().map(|(ip, endpoint)| candidate.clone().rewrite(ip, endpoint.port())).collect())
+    }
+
+    /// Legacy wrapper; the engine should fan out the plural API for multihome.
+    pub fn rewrite_remote_candidate(&self, peer: &PeerId, room: &str, local_session: &str, remote_session: &str, candidate: &str) -> Result<Option<String>> {
+        Ok(self.rewrite_remote_candidates(peer, room, local_session, remote_session, candidate)?.into_iter().next())
     }
 
     pub fn rewrite_remote_sdp(&self, peer: &PeerId, room: &str, local_session: &str, remote_session: &str, sdp: &str) -> Result<String> {
         validate_sdp_size(sdp)?;
-        let port = self.proxy(peer, room, local_session, remote_session)?.address.port();
-        let mut output = Vec::new();
+        let proxy = self.proxy(peer, room, local_session, remote_session)?;
+        let port = proxy.loopback_address()?.port();
+        let endpoints = proxy.endpoints()?;
+        let mut output = String::new();
         for raw in sdp.lines() {
             let line = raw.trim_end_matches('\r');
             if line.starts_with("a=candidate:") {
-                if let Some(candidate) = Candidate::parse(line)? { output.push(format!("a={}", candidate.rewrite(port))); }
+                if let Some(candidate) = Candidate::parse(line)? {
+                    for (ip, endpoint) in &endpoints {
+                        append_sdp_line(&mut output, &format!("a={}", candidate.clone().rewrite(*ip, endpoint.port())))?;
+                    }
+                }
             } else if line.starts_with("a=remote-candidates:") {
-                // Do not preserve a previously selected direct network path.
+                // No original direct endpoint can bypass the native carrier.
             } else if line.starts_with("c=") {
-                output.push("c=IN IP4 127.0.0.1".into());
+                append_sdp_line(&mut output, "c=IN IP4 127.0.0.1")?;
             } else if let Some(media) = line.strip_prefix("m=") {
                 let mut fields: Vec<_> = media.split_ascii_whitespace().map(str::to_owned).collect();
                 ensure!(fields.len() >= 3, "Неверная медиастрока SDP");
                 if fields[1] != "0" { fields[1] = port.to_string(); }
-                output.push(format!("m={}", fields.join(" ")));
+                append_sdp_line(&mut output, &format!("m={}", fields.join(" ")))?;
             } else if line.starts_with("a=rtcp:") {
-                output.push(format!("a=rtcp:{port} IN IP4 127.0.0.1"));
+                append_sdp_line(&mut output, &format!("a=rtcp:{port} IN IP4 127.0.0.1"))?;
             } else {
-                output.push(line.into());
+                append_sdp_line(&mut output, line)?;
             }
         }
-        Ok(output.join("\r\n") + "\r\n")
+        Ok(output)
     }
 
     /// Poll all sockets and return one bounded, fairly scheduled native batch.
@@ -305,11 +393,12 @@ impl RtcTunnel {
         }
         let proxy = self.peers.get(peer).context("UDP маршрут закрыт")?;
         let destinations: Vec<_> = proxy.observed.keys().copied()
-            .filter(|address| self.whitelist.contains(&address.ip()) && proxy.candidate_ports.contains(&address.port())).collect();
+            .filter(|(address, receiving_ip)| self.whitelist.contains(&address.ip()) && proxy.candidate_ports.contains(&address.port()) && proxy.sockets.contains_key(receiving_ip)).collect();
         if destinations.is_empty() { self.stats.no_destination_drops = self.stats.no_destination_drops.saturating_add(1); }
         let mut delivered = 0;
-        for destination in destinations {
-            match proxy.socket.send_to(bytes, destination) {
+        for (destination, receiving_ip) in destinations {
+            let Some(socket) = proxy.sockets.get(&receiving_ip) else { continue };
+            match socket.send_to(bytes, destination) {
                 Ok(length) if length == bytes.len() => { delivered += 1; self.stats.forwarded = self.stats.forwarded.saturating_add(1); }
                 _ => { self.stats.udp_send_drops = self.stats.udp_send_drops.saturating_add(1); }
             }
@@ -322,6 +411,7 @@ impl RtcTunnel {
     pub fn stats(&self) -> TunnelStats { self.stats.clone() }
 }
 
+#[derive(Clone)]
 struct Candidate {
     fields: Vec<String>,
     port: u16,
@@ -353,16 +443,17 @@ impl Candidate {
             && hostname.split('.').all(|label| !label.is_empty() && label.len() <= 63 && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
     }
 
-    fn rewrite(mut self, port: u16) -> String {
+    fn rewrite(mut self, ip: Ipv4Addr, port: u16) -> String {
+        self.fields[0] = format!("volna{:08x}", u32::from(ip));
         self.fields[2] = "udp".into();
-        self.fields[4] = "127.0.0.1".into();
+        self.fields[4] = ip.to_string();
         self.fields[5] = port.to_string();
         // Related addresses are diagnostic/base-address metadata; rewrite them
         // too so no default path points at the original remote network.
         let mut index = 8;
         while index + 1 < self.fields.len() {
             match self.fields[index].as_str() {
-                "raddr" => self.fields[index + 1] = "127.0.0.1".into(),
+                "raddr" => self.fields[index + 1] = ip.to_string(),
                 "rport" => self.fields[index + 1] = port.to_string(),
                 _ => {},
             }
@@ -370,6 +461,12 @@ impl Candidate {
         }
         format!("candidate:{}", self.fields.join(" "))
     }
+}
+
+fn append_sdp_line(output: &mut String, line: &str) -> Result<()> {
+    ensure!(output.len().saturating_add(line.len()).saturating_add(2) <= MAX_SDP_BYTES, "Переписанный SDP превышает лимит");
+    output.push_str(line); output.push_str("\r\n");
+    Ok(())
 }
 
 fn validate_sdp_size(sdp: &str) -> Result<()> {
@@ -384,7 +481,7 @@ mod tests {
     #[test]
     fn candidate_rewrite_uses_only_proxy_and_preserves_ice_generation() {
         let candidate = Candidate::parse("candidate:7 1 UDP 2122260223 203.0.113.8 52000 typ srflx raddr 10.1.2.3 rport 50000 generation 0 ufrag abc").unwrap().unwrap();
-        let rewritten = candidate.rewrite(31000);
+        let rewritten = candidate.rewrite(Ipv4Addr::LOCALHOST, 31000);
         assert!(rewritten.contains("127.0.0.1 31000 typ srflx"));
         assert!(rewritten.contains("raddr 127.0.0.1 rport 31000"));
         assert!(rewritten.ends_with("ufrag abc"));
@@ -443,7 +540,7 @@ mod tests {
         tunnel.remember_local_candidate(&peer,&room,&local,&remote,&format!("candidate:7 1 udp 100 127.0.0.1 {} typ host",endpoint.port())).unwrap();
         browser.send_to(b"initial consent",address).unwrap();
         assert_eq!(tunnel.drain_outgoing().len(),1);
-        tunnel.peers.get_mut(&peer).unwrap().observed.insert(endpoint,Instant::now()-MAX_ENDPOINT_IDLE-Duration::from_secs(1));
+        tunnel.peers.get_mut(&peer).unwrap().observed.insert((endpoint,Ipv4Addr::LOCALHOST),Instant::now()-MAX_ENDPOINT_IDLE-Duration::from_secs(1));
         assert_eq!(tunnel.forward_incoming(&peer,&room,&local,&remote,b"remote cannot renew consent").unwrap(),0);
         assert!(tunnel.peers.get(&peer).unwrap().observed.is_empty());
         assert_eq!(tunnel.forward_incoming(&peer,&room,&local,&remote,b"still not a destination").unwrap(),0);
@@ -451,4 +548,123 @@ mod tests {
         assert_eq!(tunnel.drain_outgoing().len(),1);
         assert_eq!(tunnel.forward_incoming(&peer,&room,&local,&remote,b"allowed again").unwrap(),1);
     }
+
+    fn context() -> (PeerId, String, String, String) {
+        (libp2p::identity::Keypair::generate_ed25519().public().to_peer_id(), "c".repeat(64),
+            uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string())
+    }
+
+    fn drain_until(tunnel: &mut RtcTunnel, count: usize) -> Vec<OutboundDatagram> {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut packets = Vec::new();
+        while packets.len() < count && Instant::now() < deadline {
+            packets.extend(tunnel.drain_outgoing());
+            if packets.len() < count { std::thread::sleep(Duration::from_millis(1)); }
+        }
+        packets
+    }
+
+    #[test]
+    fn plural_candidates_cover_bound_own_interfaces_with_distinct_foundations_and_bounded_sdp() {
+        let (peer, room, local, remote) = context();
+        let second = Ipv4Addr::new(127,0,0,2);
+        let mut tunnel = RtcTunnel::new([IpAddr::V4(second)]).unwrap();
+        let loopback = tunnel.configure(peer,&room,&local,&remote).unwrap();
+        let before = tunnel.peers[&peer].endpoints().unwrap();
+        assert_eq!(before.len(),2,"Two explicitly owned loopback interfaces must be available to this test");
+        assert_eq!(before[0].1,loopback);
+        assert_eq!(tunnel.configure(peer,&room,&local,&remote).unwrap(),loopback);
+        tunnel.set_local_ips([IpAddr::V4(second)]).unwrap();
+        assert_eq!(tunnel.peers[&peer].endpoints().unwrap(),before,"Repeated sync must preserve active socket ports");
+        let original = "candidate:remote7 1 UDP 2122260223 203.0.113.8 52000 typ host generation 0 ufrag abc";
+        let rewritten = tunnel.rewrite_remote_candidates(&peer,&room,&local,&remote,original).unwrap();
+        assert_eq!(rewritten.len(),2);
+        let mut foundations = BTreeSet::new();
+        for (candidate, (ip, endpoint)) in rewritten.iter().zip(&before) {
+            let fields: Vec<_> = candidate.strip_prefix("candidate:").unwrap().split_ascii_whitespace().collect();
+            assert!(fields[0].len()<=32 && fields[0].bytes().all(|b|b.is_ascii_alphanumeric()));
+            foundations.insert(fields[0]);
+            assert_eq!(fields[4],ip.to_string()); assert_eq!(fields[5],endpoint.port().to_string());
+            assert!(candidate.ends_with("ufrag abc")); assert!(!candidate.contains("203.0.113.8"));
+        }
+        assert_eq!(foundations.len(),2);
+        assert_eq!(tunnel.rewrite_remote_candidate(&peer,&room,&local,&remote,original).unwrap().as_ref(),rewritten.first());
+        assert!(tunnel.rewrite_remote_candidates(&peer,&room,&local,&remote,"candidate:7 1 tcp 100 203.0.113.8 9 typ host tcptype passive").unwrap().is_empty());
+        let sdp = format!("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 203.0.113.8\r\na={original}\r\n");
+        let output = tunnel.rewrite_remote_sdp(&peer,&room,&local,&remote,&sdp).unwrap();
+        assert_eq!(output.lines().filter(|line|line.starts_with("a=candidate:")).count(),2);
+        for candidate in &rewritten { assert!(output.contains(&format!("a={candidate}\r\n"))); }
+        assert!(output.contains("c=IN IP4 127.0.0.1\r\n"));
+        let candidate_line = format!("a={original}\r\n");
+        let large = candidate_line.repeat(MAX_SDP_BYTES/candidate_line.len()-1);
+        assert!(large.len()<MAX_SDP_BYTES);
+        assert!(tunnel.rewrite_remote_sdp(&peer,&room,&local,&remote,&large).is_err(),"Expansion must never exceed SDP budget");
+    }
+
+    #[test]
+    fn each_observed_browser_gets_reply_from_same_local_interface_and_port() {
+        let (peer,room,local,remote)=context(); let second=Ipv4Addr::new(127,0,0,2);
+        let mut tunnel=RtcTunnel::new([IpAddr::V4(second)]).unwrap();
+        let loopback=tunnel.configure(peer,&room,&local,&remote).unwrap();
+        let endpoints=tunnel.peers[&peer].endpoints().unwrap();
+        assert_eq!(endpoints.len(),2);
+        let second_proxy=endpoints.iter().find(|(ip,_)|*ip==second).unwrap().1;
+        let a=UdpSocket::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        let b=UdpSocket::bind((second,0)).unwrap();
+        a.set_read_timeout(Some(Duration::from_secs(1))).unwrap(); b.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let rogue=UdpSocket::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        rogue.send_to(b"not registered",loopback).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(1);
+        while tunnel.stats().invalid_source_drops==0 && Instant::now()<deadline { assert!(tunnel.drain_outgoing().is_empty()); std::thread::sleep(Duration::from_millis(1)); }
+        assert_eq!(tunnel.stats().invalid_source_drops,1);
+        assert_eq!(tunnel.forward_incoming(&peer,&room,&local,&remote,b"no authorized destination").unwrap(),0);
+        for browser in [&a,&b] {
+            let address=browser.local_addr().unwrap();
+            assert!(tunnel.remember_local_candidate(&peer,&room,&local,&remote,&format!("candidate:7 1 udp 100 {} {} typ host",address.ip(),address.port())).unwrap());
+        }
+        a.send_to(b"from a",loopback).unwrap(); b.send_to(b"from b",second_proxy).unwrap();
+        let packets=drain_until(&mut tunnel,2); assert_eq!(packets.len(),2);
+        assert!(packets.iter().any(|p|p.bytes==b"from a")); assert!(packets.iter().any(|p|p.bytes==b"from b"));
+        assert_eq!(tunnel.forward_incoming(&peer,&room,&local,&remote,b"reply").unwrap(),2);
+        let mut bytes=[0u8;32];
+        let (n,from)=a.recv_from(&mut bytes).unwrap(); assert_eq!(&bytes[..n],b"reply"); assert_eq!(from,loopback);
+        let (n,from)=b.recv_from(&mut bytes).unwrap(); assert_eq!(&bytes[..n],b"reply"); assert_eq!(from,second_proxy);
+        tunnel.set_local_ips([]).unwrap();
+        assert_eq!(tunnel.peers[&peer].sockets.len(),1);
+        assert!(tunnel.peers[&peer].observed.keys().all(|(browser,ip)|browser.ip()==IpAddr::V4(Ipv4Addr::LOCALHOST)&&*ip==Ipv4Addr::LOCALHOST));
+        assert!(!tunnel.remember_local_candidate(&peer,&room,&local,&remote,&format!("candidate:7 1 udp 100 {second} {} typ host",b.local_addr().unwrap().port())).unwrap());
+        assert_eq!(tunnel.forward_incoming(&peer,&room,&local,&remote,b"only a").unwrap(),1);
+        let (n,from)=a.recv_from(&mut bytes).unwrap(); assert_eq!(&bytes[..n],b"only a"); assert_eq!(from,loopback);
+        let new_local=uuid::Uuid::new_v4().to_string();
+        tunnel.configure(peer,&room,&new_local,&remote).unwrap();
+        assert!(tunnel.forward_incoming(&peer,&room,&local,&remote,b"old session").is_err());
+        assert_eq!(tunnel.forward_incoming(&peer,&room,&new_local,&remote,b"must relearn").unwrap(),0);
+        assert!(tunnel.peers[&peer].candidate_ports.is_empty()&&tunnel.peers[&peer].observed.is_empty());
+    }
+
+    #[test]
+    fn interface_count_and_per_tick_capture_remain_bounded_and_fair() {
+        let (peer,room,local,remote)=context();
+        let ips:Vec<_>=(2..=10).map(|n|IpAddr::V4(Ipv4Addr::new(127,0,0,n))).collect();
+        let mut tunnel=RtcTunnel::new(ips).unwrap();tunnel.configure(peer,&room,&local,&remote).unwrap();
+        assert_eq!(tunnel.peers[&peer].sockets.len(),MAX_PROXY_INTERFACES);
+        let endpoints=tunnel.peers[&peer].endpoints().unwrap();
+        assert!(endpoints.iter().all(|(ip,_)|!ip.is_unspecified()));
+        let first=UdpSocket::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+        let second=UdpSocket::bind((Ipv4Addr::new(127,0,0,2),0)).unwrap();
+        for browser in [&first,&second] { let addr=browser.local_addr().unwrap(); tunnel.remember_local_candidate(&peer,&room,&local,&remote,&format!("candidate:7 1 udp 100 {} {} typ host",addr.ip(),addr.port())).unwrap(); }
+        for _ in 0..40 { first.send_to(b"busy first",endpoints[0].1).unwrap(); }
+        let other=endpoints.iter().find(|(ip,_)|*ip==Ipv4Addr::new(127,0,0,2)).unwrap().1;
+        second.send_to(b"second must progress",other).unwrap();
+        let proxy=tunnel.peers.get_mut(&peer).unwrap();
+        proxy.capture(&tunnel.whitelist,Instant::now(),&mut tunnel.stats);
+        assert!(proxy.outgoing.len()<=MAX_RECEIVES_PER_PEER);
+        let deadline=Instant::now()+Duration::from_secs(1); let mut second_progress=false;
+        while !second_progress && Instant::now()<deadline {
+            second_progress=tunnel.drain_outgoing().iter().any(|p|p.bytes==b"second must progress");
+            if !second_progress { std::thread::sleep(Duration::from_millis(1)); }
+        }
+        assert!(second_progress,"A busy first interface must not starve the second");
+    }
+
 }

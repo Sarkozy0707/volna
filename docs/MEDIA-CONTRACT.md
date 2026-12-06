@@ -1,9 +1,14 @@
-# Контракт медиапанели 0.4
+# Контракт медиапанели 0.6
 
 Базовый loopback API /api/attach,state,events,command,health сохраняет ограничения
 из MEDIA-CONTRACT-0.2.md: bearer256bit во fragment, exactHost/Origin, одна client
-lease12сек,96КиБ body, bounded handlers/commands/events, никаких chat keys/history.
+lease12сек в headless/browser режиме,96КиБ body, bounded handlers/commands/events, никаких chat keys/history.
 Старый документ описывает только базовый API, изменения ниже относятся к0.3.
+
+Встроенный native host использует выданный exact client UUID и живой отзывный
+NativeHostLease без TTL fallback. Короткая пауза renderer не завершает звонок;
+старый/отозванный владелец не может заново attach. HTTP команда несёт client+epoch
+или текущий switching-ticket и проверяется ядром повторно перед эффектами.
 
 ## Настройка маршрута
 
@@ -42,13 +47,15 @@ CLI script команды `auto_network{enabled:bool}` и `retry{room:string}`
 SDP/ICE продолжают передаваться только как authenticated group-encrypted signals.
 Локальные candidate порты регистрируются только из авторизованного browser command.
 После проверки удалённого сигнала engine переписывает UDP ICE/SDP endpoints на
-локальный127.0.0.1 proxy конкретной пары peer/session; TCP ICE в этом режиме не
+proxy конкретной пары peer/session на127.0.0.1 и до7 фактических собственных IPv4; TCP ICE в этом режиме не
 используется. ICE credentials/fingerprint/ufrag и negotiation generations сохраняются.
 
 Proxy получает настоящий локальный browser UDP, сверяет IP со списком фактических
 локальных listener interfaces (relay/public addresses сюда не включаются), порт —
 с локально зарегистрированным ICE. Он никогда не резолвит удалённые mDNS имена и
-не выбирает UDP destination из удалённого сообщения. Наблюдённых endpoints до8.
+не выбирает UDP destination из удалённого сообщения. Наблюдённых endpoints до8. Каждый ответ уходит с того же принимающего локального
+сокета/IP/порта; wildcard bind и удалённые адреса не используются. Исчезнувшие
+интерфейсы удаляются из текущего набора listener адресов; до8сокетов на peer.
 
 Непрозрачные STUN/DTLS/SRTP пакеты идут через /volna/rtc-tunnel/1 request-response
 поверх конечного Noise/QUIC transport, включая добровольные circuit relay. DTO:
@@ -67,7 +74,7 @@ relay пересылает зашифрованные байты, расшифр
 ## Проверка
 
 p2p_media_smoke.mjs требует route=p2p, no ICE servers, all policy, выбранный remote
-ICE127.0.0.1, декодированные camera/screen и растущие audio/video RTP counters.
+ICE на фактическом собственном proxy адресе, декодированные camera/screen и растущие audio/video RTP counters.
 Одновременно проверяются relayed Rust routes и устойчивый прирост tunnel payload
 после ICE. Это исключает ложный PASS, когда через proxy прошли только STUN checks.
 Прямой WebRTC режим отдельно проверяется media_smoke.mjs. Физический CGNAT этим не
