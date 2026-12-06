@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ru" data-theme="signal">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+  <title>Volna · Звонок</title>
+  <link rel="stylesheet" href="/media.css">
+  <script src="/media.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <nav class="community-rail" aria-label="Контекст звонка"><span class="rail-wave"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3.5 8.5C6 4.5 9 4.5 12 8.5s6 4 8.5 0M3.5 15.5c2.5-4 5.5-4 8.5 0s6 4 8.5 0" stroke="currentColor" stroke-width="2.25" stroke-linecap="round"/></svg></span><span class="rail-room" id="rail-room-name" title="Текущее сообщество">В</span><span class="rail-caption">P2P</span><span class="rail-profile" id="rail-profile-name" title="Ваш профиль">Я</span></nav>
+    <aside class="sidebar" aria-label="Комната и настройки">
+      <a class="brand" href="#" aria-label="Volna">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3.5 8.5C6 4.5 9 4.5 12 8.5s6 4 8.5 0M3.5 15.5c2.5-4 5.5-4 8.5 0s6 4 8.5 0" stroke="currentColor" stroke-width="2.25" stroke-linecap="round"/></svg>
+        <span>volna<small>на одной волне</small></span>
+      </a>
+
+      <div class="room-picker">
+        <div class="side-label">ВАША КОМНАТА</div>
+        <label for="room-select">Сообщество</label>
+        <select id="room-select" aria-label="Сообщество"><option value="">Загрузка…</option></select>
+        <label for="channel-select">Голосовой канал</label>
+        <select id="channel-select" aria-label="Голосовой канал"><option value="">Выберите сообщество</option></select>
+        <button id="join-button" class="primary join-button" disabled>
+          <span data-button-label>Подключиться к комнате</span>
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <p class="permission-note">Микрофон — с вашего разрешения.<br>Камера и экран — по отдельной кнопке.</p>
+      </div>
+
+      <div class="sidebar-settings">
+        <details class="device-settings">
+          <summary><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 13v-2a8 8 0 0 1 16 0v2M4 12H3v7h4v-7H4Zm16 0h1v7h-4v-7h3Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Устройства и качество</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
+          <div class="settings-content">
+            <label for="mic-select">Микрофон</label><select id="mic-select"><option value="">По умолчанию</option></select>
+            <label for="speaker-select">Вывод звука</label><select id="speaker-select"><option value="">По умолчанию</option></select>
+            <label for="camera-select">Камера</label><select id="camera-select"><option value="">По умолчанию</option></select>
+            <label for="quality-select">Демонстрация экрана</label>
+            <select id="quality-select"><option value="720p15">720p · 15 кадров/с</option><option value="1080p30">1080p · 30 кадров/с</option></select>
+            <p id="quality-info" class="hint">Размер и частота кадров зависят от источника.</p>
+          </div>
+        </details>
+
+        <details class="network-settings" id="ice-settings">
+          <summary><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 8h10M7 16h10M4 8h0m16 0h0M4 16h0m16 0h0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="9" cy="8" r="2" fill="currentColor"/><circle cx="15" cy="16" r="2" fill="currentColor"/></svg><span>Соединение</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
+          <div class="settings-content">
+            <label for="media-route-select">Маршрут медиа</label>
+            <select id="media-route-select"><option value="p2p">Через сеть Volna</option><option value="direct">Напрямую · дополнительный режим</option></select>
+            <p id="route-description" class="hint route-description">Зашифрованные пакеты проходят через P2P связи участников.</p>
+            <button id="route-save" class="quiet-button" disabled>Сохранить маршрут</button>
+            <div class="settings-divider"></div>
+            <div class="side-label">ДОПОЛНИТЕЛЬНЫЕ ICE ПАРАМЕТРЫ</div>
+            <p class="hint">Для прямого WebRTC режима. Основному маршруту Volna отдельный STUN / TURN не нужен.</p>
+            <div id="ice-server-list" class="ice-server-list"></div>
+            <button id="ice-add" class="quiet-button">+ Добавить ICE сервер</button>
+            <label class="check-label" for="relay-only"><input type="checkbox" id="relay-only"><span>Только TURN в прямом режиме</span></label>
+            <button id="ice-save" class="quiet-button">Сохранить ICE настройки</button>
+            <p id="ice-status" class="hint">Данные доступа остаются в памяти до выхода из Volna.</p>
+          </div>
+        </details>
+      </div>
+
+      <div class="sidebar-footer" role="status"><span class="status-dot" id="bridge-dot" aria-hidden="true"></span><span id="bridge-label">Подключаем локальное ядро…</span></div>
+      <div class="sidebar-footnote"><svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m8 2 4.5 2v3.5c0 3-4.5 5.5-4.5 5.5S3.5 10.5 3.5 7.5V4L8 2Z" stroke="currentColor" stroke-width="1.2"/><path d="m6 7.5 1.3 1.3L10 6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Медиа защищены WebRTC</span></div>
+    </aside>
+
+    <main class="main-panel">
+      <header class="topbar">
+        <div class="call-heading"><p class="eyebrow"><span class="eyebrow-mark" aria-hidden="true"></span>ПРОСТРАНСТВО ЗВОНКА</p><h1 id="call-title">Соберите своих людей</h1></div>
+        <div class="header-badges"><div class="layout-switch" role="group" aria-label="Вид звонка"><button data-call-layout="auto" aria-pressed="true" title="Автоматический вид по источникам">Авто</button><button data-call-layout="video" aria-pressed="false" title="Сетка участников">Сетка</button><button data-call-layout="voice" aria-pressed="false" title="Аватары; кнопки источников остаются независимыми">Голос</button></div><span class="badge route-badge" id="route-badge">Через сеть Volna</span><span class="badge" id="peer-count">0 участников</span></div>
+      </header>
+
+      <section id="notice" class="notice" aria-live="polite" hidden><span id="notice-text"></span><button id="notice-close" class="icon-button" aria-label="Закрыть уведомление">×</button></section>
+      <section id="lease-conflict" class="lease-conflict" hidden><div><h2>Звонок открыт в другой вкладке</h2><p>Переключение завершит её захват устройств.</p></div><button id="takeover-button" class="primary">Управлять здесь</button></section>
+      <section id="route-help" class="route-help" hidden><div><h2>Попробуем другой путь?</h2><p>P2P маршрут через Volna. Источники остановятся — включите нужные снова.</p></div><button id="fallback-p2p" class="primary">Переподключиться через Volna</button></section>
+
+      <div class="call-workspace" id="call-workspace" data-layout="voice">
+        <section class="room-intro" id="room-intro" hidden><div><h2 id="room-headline">Можно просто быть рядом.</h2><p id="room-subline">Камера и экран включаются отдельно.</p></div><span class="room-view-hint">Вид меняет расположение, источники — кнопками ниже.</span></section>
+        <section id="empty-state" class="empty-state">
+          <div class="empty-signal" aria-hidden="true"><svg viewBox="0 0 180 120" fill="none"><path class="signal-orbit" d="M16 59.5C16 26 49 9 90 9s74 17 74 50.5S131 111 90 111 16 93 16 59.5Z"/><path d="M39 62c10-25 24 25 35 0s24 25 35 0 24 25 35 0M39 47c10-25 24 25 35 0s24 25 35 0 24 25 35 0" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg></div>
+          <p class="empty-kicker">МЕСТО ДЛЯ ВАШИХ РАЗГОВОРОВ</p>
+          <h2>Ближе. Даже на расстоянии.</h2>
+          <p>Выберите канал слева и подключайтесь.<br>Всё остальное — когда будете готовы.</p>
+          <div class="empty-facts"><span>Голос</span><span>Камера</span><span>Экран</span><span>До 8 участников</span></div>
+        </section>
+
+        <section id="screen-section" class="screen-section" hidden><div class="section-heading"><h2><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M8 20h8m-4-4v4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>Демонстрация экрана</h2><span>Источник выбирает владелец</span></div><div id="screen-grid" class="screen-grid"></div></section>
+        <section id="people-section" class="people-section" hidden><div class="section-heading"><h2>В комнате</h2><span id="mesh-label">Подключение к участникам…</span></div><div id="people-grid" class="people-grid"></div></section>
+        <button id="enable-audio" class="audio-unlock" hidden>Разрешить воспроизведение звука</button>
+      </div>
+
+      <section class="diagnostics"><details><summary><span>Статистика соединений</span><span id="stats-summary">Нет активных соединений</span><span class="disclosure-chevron" aria-hidden="true"></span></summary><div id="stats-list"></div></details><p id="call-status">Устройства выключены. Подключитесь, когда будете готовы.</p></section>
+
+      <footer class="call-controls" aria-label="Управление звонком">
+        <div class="control-dock">
+          <div class="capture-indicator"><span id="capture-dot" class="status-dot"></span><div><strong id="capture-title">Вы вне звонка</strong><small id="capture-description">Устройства не захватываются</small></div></div>
+          <div class="control-buttons">
+            <button id="mic-button" class="dock-button" disabled aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3" stroke="currentColor" stroke-width="1.75"/><path d="M6 11a6 6 0 0 0 12 0M12 17v4m-3 0h6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg><span data-button-label>Микрофон</span></button>
+            <button id="deafen-button" class="dock-button" disabled aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 13v-2a8 8 0 0 1 16 0v2M4 12H3v7h4v-7H4Zm16 0h1v7h-4v-7h3Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-button-label>Звук</span></button>
+            <button id="camera-button" class="dock-button" disabled aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="6" width="12" height="12" rx="3" stroke="currentColor" stroke-width="1.75"/><path d="m15 10 6-3v10l-6-3" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-button-label>Камера</span></button>
+            <button id="screen-button" class="dock-button" disabled aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" stroke="currentColor" stroke-width="1.75"/><path d="M8 20h8m-4-4v4m-3-9 3-3 3 3m-3-3v6" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-button-label>Экран</span></button>
+            <span class="dock-divider" aria-hidden="true"></span>
+            <button id="leave-button" class="dock-button danger" disabled><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 11c5.4-5.3 12.6-5.3 18 0v5l-5-1v-3a10 10 0 0 0-8 0v3l-5 1v-5Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-button-label>Выйти</span></button>
+          </div>
+        </div>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>

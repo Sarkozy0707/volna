@@ -1,0 +1,16 @@
+Volna — original project license not specified
+
+The original Volna project has not been assigned a public source-code license.
+Public source availability and the authorized friend-test alpha distribution do
+not imply an MIT, Apache, AGPL or other unspecified copyright license grant.
+Contact the project owner through https://github.com/Sarkozy0707/volna for terms
+of reuse beyond permissions otherwise provided by applicable law.
+
+This statement applies only to original project material. Third-party components
+retain their respective licenses and permissions. See THIRD_PARTY.md and the
+THIRD_PARTY_NOTICES.txt / THIRD_PARTY_COMPONENTS.json / THIRD_PARTY_SOURCES.zip
+included in the Windows distribution. No third-party license is replaced by this
+statement. Microsoft Edge and Windows are not bundled with Volna.
+
+Alpha software is supplied for testing, with no promise of reliability, data
+recovery, connectivity or support. Back up your local profile before updating.

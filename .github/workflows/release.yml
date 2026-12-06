@@ -1,0 +1,30 @@
+name: Prepare unsigned Windows alpha (maintainer runner)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: volna-windows-release
+  cancel-in-progress: false
+jobs:
+  windows-package:
+    # Explicit trusted GNU toolchain/cache must be provisioned by the owner.
+    # Never run this privileged self-hosted job on pull_request code.
+    runs-on: [self-hosted, Windows, X64, volna-release]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build offline package with pre-provisioned trusted tools
+        shell: pwsh
+        env:
+          VOLNA_RELEASE_PYTHON: ${{ vars.VOLNA_RELEASE_PYTHON }}
+          VOLNA_RELEASE_CARGO_HOME: ${{ vars.VOLNA_RELEASE_CARGO_HOME }}
+          VOLNA_RELEASE_RUST_ROOT: ${{ vars.VOLNA_RELEASE_RUST_ROOT }}
+          VOLNA_RELEASE_MINGW_BIN: ${{ vars.VOLNA_RELEASE_MINGW_BIN }}
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP ("Volna-Release-" + [guid]::NewGuid().ToString())
+          ./scripts/build_release.ps1 -Python $env:VOLNA_RELEASE_PYTHON -CargoHome $env:VOLNA_RELEASE_CARGO_HOME -RustRoot $env:VOLNA_RELEASE_RUST_ROOT -MingwBin $env:VOLNA_RELEASE_MINGW_BIN -Output $out
+      # This job does not publish. The maintainer reviews exact binaries,
+      # installer lifecycle evidence and notices before GitHub prerelease upload.

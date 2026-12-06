@@ -1,0 +1,53 @@
+[package]
+name = "volna"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Local-first peer-to-peer community messenger"
+publish = false
+default-run = "volna"
+
+[features]
+installer = ["dep:windows"]
+
+[[bin]]
+name = "volna"
+path = "src/main.rs"
+
+[[bin]]
+name = "volna-setup"
+path = "src/bin/volna-setup.rs"
+required-features = ["installer"]
+
+[dependencies]
+anyhow = "=1.0.100"
+axum = { version = "=0.8.6", default-features = false, features = ["http1", "tokio", "json", "query"] }
+base64 = "=0.22.1"
+chacha20poly1305 = "=0.10.1"
+clap = { version = "=4.5.51", features = ["derive"] }
+cpal = "=0.16.0"
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow"] }
+futures = "=0.3.31"
+fs2 = "=0.4.3"
+hex = "=0.4.3"
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
+iroh = { version = "=1.6.0", default-features = false, features = ["tls-ring"] }
+libp2p = { version = "=0.56.0", features = ["tokio", "tcp", "quic", "dns", "relay", "dcutr", "noise", "yamux", "mdns", "gossipsub", "request-response", "cbor", "macros", "identify", "ping"] }
+rand = "=0.8.5"
+rfd = { version = "=0.15.4", default-features = false }
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.145"
+sha2 = "=0.10.9"
+tokio = { version = "=1.48.0", features = ["rt-multi-thread", "sync", "macros", "time", "signal", "net"] }
+uuid = { version = "=1.18.1", features = ["v4", "serde"] }
+webbrowser = "=1.2.8"
+subtle = "=2.6.1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
+
+[profile.release]
+lto = "thin"
+strip = true
+

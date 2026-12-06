@@ -1,0 +1,52 @@
+{
+  "scope": "Collected runtime/license texts; tools are not redistributed. Static-link notices are preserved. SPDX MIT is only an explicitly marked standard-terms fallback, not an invented component copyright notice.",
+  "mingwCommit": "9b3dd0125792fe94d16cacdc596dbd42fca1b369",
+  "files": [
+    {
+      "file": "DISCLAIMER.PD.txt",
+      "source": "https://raw.githubusercontent.com/mingw-w64/mingw-w64/9b3dd0125792fe94d16cacdc596dbd42fca1b369/DISCLAIMER.PD",
+      "sha256": "87f33608570312a0f2a9745edcb2527275df813b13982e8c3b3f893d88a4141a"
+    },
+    {
+      "file": "DISCLAIMER.txt",
+      "source": "https://raw.githubusercontent.com/mingw-w64/mingw-w64/9b3dd0125792fe94d16cacdc596dbd42fca1b369/DISCLAIMER",
+      "sha256": "039ed6b4f31bb7fb97e733170b58cc435335352e4745734fcfd113877fdaf340"
+    },
+    {
+      "file": "GCC-Runtime-Exception-3.1.txt",
+      "source": "Rust1.92.0 toolchain/share/doc/COPYING.RUNTIME; https://gcc.gnu.org/git/?p=gcc.git;a=blob_plain;f=COPYING.RUNTIME;hb=releases/gcc-16.2.0",
+      "sha256": "28e85c5aa4af9b4f1dfe6b4817aa3eefb3eaaee7fd735045016f29ccf50276a1"
+    },
+    {
+      "file": "GPL-3.0.txt",
+      "source": "Rust1.92.0 toolchain/share/doc/COPYING3; https://gcc.gnu.org/git/?p=gcc.git;a=blob_plain;f=COPYING3;hb=releases/gcc-16.2.0",
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+    },
+    {
+      "file": "MinGW-w64-14.0.0-COPYING.txt",
+      "source": "https://raw.githubusercontent.com/mingw-w64/mingw-w64/9b3dd0125792fe94d16cacdc596dbd42fca1b369/COPYING",
+      "sha256": "99a69660981156c21336fdb5661f89341b013c94e4bf9e1c7467b4745718397f"
+    },
+    {
+      "file": "MinGW-w64-14.0.0-runtime.txt",
+      "source": "https://raw.githubusercontent.com/mingw-w64/mingw-w64/9b3dd0125792fe94d16cacdc596dbd42fca1b369/COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt",
+      "sha256": "1db8da07b436c68833c0673ffee3d9fcb2526047f3820b81661865dfedc79a1f"
+    },
+    {
+      "file": "MinGW-w64-14.0.0-tools.txt",
+      "source": "https://raw.githubusercontent.com/mingw-w64/mingw-w64/9b3dd0125792fe94d16cacdc596dbd42fca1b369/COPYING.MinGW-w64/COPYING.MinGW-w64.txt",
+      "sha256": "f38e6194bd3bfa1b654f118e5acefe0aead437bbe669eee43957ccc65a7127f1"
+    },
+    {
+      "file": "SPDX-MIT-standard.txt",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/d46e94e2c78ceede1cfc63cfa0396472d2798d4c/text/MIT.txt",
+      "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
+    },
+    {
+      "file": "winpthreads-14.0.0-COPYING.txt",
+      "source": "https://raw.githubusercontent.com/mingw-w64/mingw-w64/9b3dd0125792fe94d16cacdc596dbd42fca1b369/mingw-w64-libraries/winpthreads/COPYING",
+      "sha256": "63263614cdd29f2f93cba85e992f041b31f9fc7b4033692f31269489a8a1b177"
+    }
+  ],
+  "mingwTag": "v14.0.0"
+}

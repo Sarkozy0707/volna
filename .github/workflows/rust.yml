@@ -1,0 +1,25 @@
+name: Rust checks and real local peers
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Pinned Rust toolchain
+        run: rustup toolchain install 1.92.0 --profile minimal
+      - name: Unit and domain checks
+        run: cargo +1.92.0 test --release --locked
+      - name: Build Windows application
+        run: cargo +1.92.0 build --release --locked --bin volna
+      - name: Installer pure unit checks (without embedded release payload)
+        run: cargo +1.92.0 test --release --locked --features installer --bin volna-setup
+      - name: Three real local peer processes
+        run: python scripts/smoke.py --exe target/release/volna.exe
+      # A hosted runner is not evidence for physical audio, manual UI or WAN NAT.
