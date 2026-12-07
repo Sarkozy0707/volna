@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
+  <title id="title">Volna</title>
+  <desc id="desc">P2P-мессенджер с локальной историей. WINDOWS / ALPHA.</desc>
+  <defs>
+    <pattern id="grain" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="2" cy="3" r=".65" fill="#e8e5df" opacity=".1"/><circle cx="10" cy="9" r=".45" fill="#e8e5df" opacity=".07"/></pattern>
+    <pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(40)"><path d="M0 0V5" stroke="#e8e5df" stroke-opacity=".2"/></pattern>
+  </defs>
+  <rect width="1200" height="360" rx="12" fill="#090d0f"/>
+  <rect width="1200" height="360" rx="12" fill="url(#grain)"/>
+  <rect x=".5" y=".5" width="1199" height="359" rx="11.5" fill="none" stroke="#e8e5df" stroke-opacity=".2"/>
+  <path d="M770 0H1200V65L1185 60L1170 70L1153 64L1134 75L1110 67L1091 76L1071 69L1048 78L1024 72L1006 82L982 75L960 82L939 74L915 85L890 78L869 85L850 77L825 86L804 77L785 82Z" fill="url(#hatch)"/>
+  <rect x="52" y="35" width="7" height="18" fill="#d92532"/>
+  <text x="73" y="49" fill="#b2b1ad" font-family="Consolas,monospace" font-size="15" letter-spacing="3">01 / WINDOWS / ALPHA</text>
+  <text x="48" y="157" fill="#e8e5df" font-family="Georgia,Times New Roman,serif" font-size="96" font-style="italic" letter-spacing="-4">Volna</text>
+  <path d="M53 179H269L292 175H425" stroke="#d92532" stroke-width="3"/>
+  <text x="52" y="227" fill="#e8e5df" font-family="Segoe UI,Arial,sans-serif" font-size="27">Сообщества. Переписка. Голос.</text>
+  <text x="52" y="264" fill="#aaa9a5" font-family="Segoe UI,Arial,sans-serif" font-size="21">P2P-мессенджер с локальной историей</text>
+  <path d="M52 291H665" stroke="#e8e5df" stroke-opacity=".18"/>
+  <text x="52" y="325" fill="#b7b6b2" font-family="Consolas,monospace" font-size="15" letter-spacing="1">RUST  /  EGUI  /  SQLITE  /  WEBRTC</text>
+  <g fill="none" stroke-linecap="round">
+  <circle cx="945" cy="180" r="109" stroke="#e8e5df" stroke-opacity=".14"/>
+  <circle cx="945" cy="180" r="132" stroke="#e8e5df" stroke-opacity=".07" stroke-dasharray="1 7"/>
+  <path d="M825 164Q855 116 885 164T945 164T1005 164T1065 164" stroke="#e8e5df" stroke-width="8"/>
+  <path d="M825 202Q855 154 885 202T945 202T1005 202T1065 202" stroke="#d92532" stroke-width="8"/>
+  <path d="M784 180H806M1085 180H1107M945 29V49M945 311V331" stroke="#e8e5df" stroke-opacity=".4"/>
+</g>
+  <path d="M1167 295L1147 336M1180 295L1160 336" stroke="#d92532" stroke-width="5"/>
+</svg>

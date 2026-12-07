@@ -12,6 +12,8 @@ P2P-мессенджер для небольших сообществ: текс�
 [Быстрый старт](#скачать-и-начать) · [Как устроена сеть](#как-работает-сеть) ·
 [Архитектура](docs/ARCHITECTURE.md) · [English](#english)
 
+![Volna — P2P-мессенджер для Windows](docs/volna-cover.svg)
+
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/daylight-native.png">
   <img src="docs/screenshots/signal-native.png" width="100%" alt="Volna: список каналов сообщества, локальная переписка и участники в нативном Windows-интерфейсе">
